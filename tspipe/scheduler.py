@@ -275,7 +275,7 @@ def new_schedule_start(devices, batch_index, micro_idx, is_target, view_idx, opt
         schedule = []
         dependency = None
         for dev_id in range(num_devices):
-            if backprop[dev_id] == -1:
+            if backprop[dev_id] == -1: # Forward 단계 스케줄링 (해당 파티션이 아직 backward를 시작하지 않은 경우)
 
                 if optimize[dev_id] > 0:
 
@@ -299,10 +299,10 @@ def new_schedule_start(devices, batch_index, micro_idx, is_target, view_idx, opt
 
                     view_idx_int = 1 if view_idx[dev_id] >= num_batches else 0
 
-                    # Dependency
+                    # Dependency. 마지막 파티션이 마지막 forward를 처리할 경우 dependency 설정 
                     if dev_id == num_devices - 1 and is_target[dev_id] == 4*num_batches - 1:
                         dependency = batch_index
-                        backprop[dev_id] = 4*num_batches - 1
+                        backprop[dev_id] = 4*num_batches - 1 # (나중 backward 시작 시점)
 
                     # Model Update Version
                     if micro_idx[dev_id] == 0 and batch_count[dev_id] % (2*num_batches) == 0:
@@ -325,7 +325,7 @@ def new_schedule_start(devices, batch_index, micro_idx, is_target, view_idx, opt
                     if batch_count[dev_id] >= 4*num_batches and optimize[dev_id] == 0:
                         optimize[dev_id] = optimize_len
                         batch_count[dev_id] = 0
-            else:
+            else: # Backward 단계 스케줄링 (해당 파티션이 backward 단계에 들어간 경우)
                 if grad_micro_idx[dev_id] < 0:
                     grad_micro_idx[dev_id] += 2 * num_batches
 
@@ -350,7 +350,7 @@ def new_schedule_start(devices, batch_index, micro_idx, is_target, view_idx, opt
 
             schedule.append(PipelineSchedule(block) if block is not None else None)
         repeat.append(schedule)
-    return repeat
+    return repeat # -> List[List[PipelineSchedule]]바깥 리스트: 각 clock (시간 스텝)
 
 
 def new_schedule_repeat(devices, batch_index, micro_idx, is_target, view_idx, optimize, batch_count, optimize_len):
@@ -543,6 +543,7 @@ class TSPipeScheduler():
             self.num_skip_staleness = config['optimizer']['num_skip_initial_staleness']
             self.gpipe_num_ubatch = None
 
+    # 스케줄 내 작업 유효성 체크: 스케줄에서 요구하는 batch가 input queue에 들어올 때까지 blocking
     def throttle_until_batch_available(self, lst_sched: Iterable[Optional[PipelineSchedule]]):
         # throttle scheduling
         for subsched in lst_sched:
@@ -566,6 +567,7 @@ class TSPipeScheduler():
                     self.throttle_until_batch_available(sched)
                     yield sched
 
+        # 초기 warm-up 단계 (Staleness 허용)
         for batch_idx in range(1, self.num_skip_staleness + 1):
             schedule = schedule_without_pipeline(n, batch_idx, optimize_len)
             for sched in schedule:
@@ -573,20 +575,28 @@ class TSPipeScheduler():
                 yield sched
         batch_index = self.num_skip_staleness + 1
 
+        # Staleness 허용이 끝난 후, 정상적인 pipeline scheduling 시작
+        # micro_idx, is_target, view_idx, optimize 상태 변수를 기반으로 초기 스케줄 구성
         micro_idx, view_idx, is_target, optimize = [0] * n, [0] * n, [0] * n, [0] * n
         batch_count = []
         for i in range(num_devices):
             batch_count.append(-i)
+        
+        # forward-only warm-up (적재)
         schedule = schedule_start(n, batch_index, micro_idx, is_target, view_idx, optimize_len)
         for sched in schedule:
             self.throttle_until_batch_available(sched)
             yield sched
+        
+        # forward + backward 초기화 (시동)
         schedule = new_schedule_start(n, batch_index, micro_idx, is_target, view_idx,
                                       optimize, batch_count, optimize_len)
         for sched in schedule:
             self.throttle_until_batch_available(sched)
             yield sched
         batch_index += 1
+
+        # 본격적으로 pipeline 학습 반복 시작. 매 cycle에 대해 파티션별로 forward/backward 작업 할당
         while True:
             schedule = new_schedule_repeat(n, batch_index, micro_idx, is_target, view_idx,
                                            optimize, batch_count, optimize_len)

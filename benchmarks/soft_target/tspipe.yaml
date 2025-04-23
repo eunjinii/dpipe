@@ -6,6 +6,8 @@ tspipe:
   model_split:
     target: [8, 4, 4, 14]
     online: [7, 8, 16, 26]
+    # target: [8, 7, 7, 8] # evenly split
+    # online: [14, 14, 14, 15]
   
   optimizer:
     skip_optimizer: False

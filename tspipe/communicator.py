@@ -515,14 +515,28 @@ class Communicator:
 
         for thread in [*self.lst_threads_recv_nccl, *self.lst_threads_send_nccl]:
             thread.join()
-        if wait:
-            print("Finish wait")
-            if self.device is not None:
-                dist.barrier()
-        print("Finish OK")
+        # if wait:
+        #     print("Finish wait")
+        #     if self.device is not None:
+        #         dist.barrier()
+        # print("Finish OK")
 
-        # dirty
-        sleep(5)
+        # # dirty
+        # sleep(5)
+        if wait and self.device is not None:
+            try:
+                print("Finish wait")
+                dist.barrier()
+            except RuntimeError:
+                pass
+
+        # destroy process group 가능하면 게임에서 해제
+        if dist.is_initialized():
+            print("Destroying process group...")
+            dist.destroy_process_group()
+
+        print("Finish OK")
+        sleep(5)  # 전체 sync 위해 가능성 있는 idle 시간
 
     channel_name_set = set()
 

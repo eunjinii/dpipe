@@ -6,6 +6,7 @@ from queue import Queue as LocalQueue
 from threading import Condition, Thread
 from time import sleep
 from typing import Callable, Dict, List, Optional, Union
+from multiprocessing import Process, Queue
 
 import torch
 
@@ -584,7 +585,7 @@ class GpuWorker(BaseWorker):
         model = ctx.partition_target
         trained_model_state_dict = model.cpu().state_dict()
 
-        # Send paratitions
+        # Send partitions
         self.comm.send(f'model_out_{self.partition_id}', trained_model_state_dict)
 
         # dirty

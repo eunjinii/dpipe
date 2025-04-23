@@ -13,6 +13,10 @@ import torch.backends.cudnn as cudnn
 import torchvision.datasets as dst
 import torchvision.transforms as transforms
 
+import torch.distributed as dist
+import torch.nn.parallel
+from torch.utils.data.distributed import DistributedSampler
+
 import dataset.datasets as small_datasets
 from models.factory import create_model
 from utils import (AverageMeter, accuracy, count_parameters_in_MB,
@@ -54,6 +58,14 @@ fh = logging.FileHandler(os.path.join(args.save_root, 'log.txt'))
 fh.setFormatter(logging.Formatter(log_format))
 logging.getLogger().addHandler(fh)
 
+def setup_distributed():
+    dist.init_process_group(backend="nccl")  # Best for multi-GPU training
+    local_rank = int(os.environ["LOCAL_RANK"])
+    world_size = dist.get_world_size()
+    torch.cuda.set_device(local_rank)  # Assign correct GPU
+    return local_rank, world_size
+# local_rank = setup_distributed()
+# device = torch.device(f"cuda:{local_rank}")
 
 def main():
     np.random.seed(args.seed)
@@ -66,9 +78,20 @@ def main():
     logging.info("unparsed_args = %s", unparsed)
     image_size = 32 if 'cifar' in args.data_name else 224
 
-    logging.info('----------- Network Initialization --------------')
+
+    local_rank, world_size = setup_distributed()
+    device = torch.device(f"cuda:{local_rank}")
+
+    # Move model to correct GPU before wrapping it in DDP
     net = create_model(args.net_name, num_class=args.num_class, image_size=image_size)
-    net = net.cuda()
+    net = net.to(device)
+    net = torch.nn.parallel.DistributedDataParallel(net, device_ids=[local_rank], output_device=local_rank)
+    
+    # dist.barrier()
+    logging.info('----------- Network Initialization --------------')
+
+    # net = torch.nn.DataParallel(net, device_ids=[0,1,2,3])
+    # net = net.cuda() 
     logging.info('%s', net)
     logging.info("param size = %fMB", count_parameters_in_MB(net))
     logging.info('-----------------------------------------------')
@@ -145,14 +168,36 @@ def main():
             ])
 
     # define data loader
+    # train_loader = torch.utils.data.DataLoader(
+    #         train_dataset(root=args.img_root, transform=train_transform),
+    #         batch_size=args.batch_size, shuffle=True, num_workers=16, pin_memory=True)
+    # test_loader = torch.utils.data.DataLoader(
+    #         test_dataset(root=args.img_root, transform=test_transform),
+    #         batch_size=args.batch_size, shuffle=False, num_workers=16, pin_memory=True)
+
+    train_sampler = DistributedSampler(train_dataset(root=args.img_root, transform=train_transform))
     train_loader = torch.utils.data.DataLoader(
-            train_dataset(root=args.img_root, transform=train_transform),
-            batch_size=args.batch_size, shuffle=True, num_workers=16, pin_memory=True)
+        train_dataset(root=args.img_root, transform=train_transform),
+        batch_size=args.batch_size // world_size,  # Adjust batch size per GPU
+        sampler=train_sampler,
+        num_workers=8,
+        pin_memory=True
+    )
+
+    test_sampler = DistributedSampler(test_dataset(root=args.img_root, transform=test_transform), shuffle=False)
     test_loader = torch.utils.data.DataLoader(
-            test_dataset(root=args.img_root, transform=test_transform),
-            batch_size=args.batch_size, shuffle=False, num_workers=16, pin_memory=True)
+        test_dataset(root=args.img_root, transform=test_transform),
+        batch_size=args.batch_size // world_size,
+        sampler=test_sampler,
+        num_workers=8,
+        pin_memory=True
+    )
 
     best_top1 = 0
+    if args.epochs == 0:
+        print(f"[rank{local_rank}]: Exiting without training (epochs=0)")
+        dist.destroy_process_group()
+        return
     for epoch in range(1, args.epochs+1):
         adjust_lr(optimizer, epoch)
 
@@ -215,7 +260,7 @@ def train(train_loader, net, optimizer, criterion, epoch):
         batch_time.update(time.time() - end)
         end = time.time()
 
-        if i % args.print_freq == 0:
+        if i % args.print_freq == 0 and dist.get_rank() == 0:
             log_str = ('Epoch[{0}]:[{1:03}/{2:03}] '
                        'Time:{batch_time.val:.4f} '
                        'Data:{data_time.val:.4f}  '

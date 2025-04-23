@@ -20,6 +20,9 @@ from tspipe.utils import (find_path_tensor_requires_grad, get_bytes,
                           traverse_object_tensor_foreach, traverse_path_apply,
                           traverse_tensor_map, use_stream, wait_stream)
 
+from profiler_utils import create_compute_profile_hooks
+
+
 __all__ = ['TaskType', 'GpuTask', 'GpuTaskContext', 'StreamType', 'StreamDescriptor',
            'TaskContext', 'ParamStorage', 'slice_parameters']
 
@@ -799,18 +802,33 @@ class GpuTask():
             self.device_id = -1
 
     # (Callback, Condition_Callback, Stashable)
+    # task_fn_map = {
+    #     TaskType.TASK_COMPUTE_FORWARD:  (compute_forward,   compute_forward_condition),  # noqa: E202
+    #     TaskType.TASK_COMPUTE_BACKWARD: (compute_backward,  None                     ),  # noqa: E202
+    #     TaskType.TASK_COMPUTE_LOSS:     (compute_loss,      None                     ),  # noqa: E202
+    #     TaskType.TASK_COPY_BATCH:       (copy_batch,        copy_batch_condition     ),  # noqa: E202
+    #     TaskType.TASK_COPY_BATCH_OUT:   (copy_batch_out,    copy_batch_out_condition ),  # noqa: E202
+    #     TaskType.TASK_COPY_MODEL:       (copy_model,        copy_model_condition     ),  # noqa: E202
+    #     TaskType.TASK_COPY_GRAD:        (copy_grad,         None                     ),  # noqa: E202
+    #     TaskType.TASK_COPY_GRAD_OUT:    (copy_grad_out, copy_grad_out_condition  ),      # noqa: E202
+    #     TaskType.TASK_FEED_BATCH:       (feed_batch,        None                     ),  # noqa: E202
+    #     TaskType.TASK_TERMINATE:        (terminate, None),
+    #     TaskType.TASK_COMPUTE_OPTIMIZE_GPU: (compute_optimize_gpu,  None             ),  # noqa: E202
+    # }
+
+    # For profiling runtime and memory usage of each task
     task_fn_map = {
-        TaskType.TASK_COMPUTE_FORWARD:  (compute_forward,   compute_forward_condition),  # noqa: E202
-        TaskType.TASK_COMPUTE_BACKWARD: (compute_backward,  None                     ),  # noqa: E202
-        TaskType.TASK_COMPUTE_LOSS:     (compute_loss,      None                     ),  # noqa: E202
-        TaskType.TASK_COPY_BATCH:       (copy_batch,        copy_batch_condition     ),  # noqa: E202
-        TaskType.TASK_COPY_BATCH_OUT:   (copy_batch_out,    copy_batch_out_condition ),  # noqa: E202
-        TaskType.TASK_COPY_MODEL:       (copy_model,        copy_model_condition     ),  # noqa: E202
-        TaskType.TASK_COPY_GRAD:        (copy_grad,         None                     ),  # noqa: E202
-        TaskType.TASK_COPY_GRAD_OUT:    (copy_grad_out, copy_grad_out_condition  ),      # noqa: E202
-        TaskType.TASK_FEED_BATCH:       (feed_batch,        None                     ),  # noqa: E202
-        TaskType.TASK_TERMINATE:        (terminate, None),
-        TaskType.TASK_COMPUTE_OPTIMIZE_GPU: (compute_optimize_gpu,  None             ),  # noqa: E202
+        TaskType.TASK_COMPUTE_FORWARD:  (create_compute_profile_hooks("compute_forward", compute_forward),      compute_forward_condition   ),
+        TaskType.TASK_COMPUTE_BACKWARD: (create_compute_profile_hooks("compute_backward", compute_backward),    None                        ),
+        TaskType.TASK_COMPUTE_LOSS:     (create_compute_profile_hooks("compute_loss", compute_loss),            None                        ),
+        TaskType.TASK_COPY_BATCH:       (create_compute_profile_hooks("copy_batch", copy_batch),                copy_batch_condition        ),
+        TaskType.TASK_COPY_BATCH_OUT:   (create_compute_profile_hooks("copy_batch_out", copy_batch_out),        copy_batch_out_condition    ),
+        TaskType.TASK_COPY_MODEL:       (create_compute_profile_hooks("copy_model", copy_model),                copy_model_condition        ),
+        TaskType.TASK_COPY_GRAD:        (create_compute_profile_hooks("copy_grad", copy_grad),                  None                        ),
+        TaskType.TASK_COPY_GRAD_OUT:    (create_compute_profile_hooks("copy_grad_out", copy_grad_out),          copy_grad_out_condition     ),    
+        TaskType.TASK_FEED_BATCH:       (create_compute_profile_hooks("feed_batch", feed_batch),                None                        ),
+        TaskType.TASK_TERMINATE:        (create_compute_profile_hooks("terminate", terminate),                  None                        ),
+        TaskType.TASK_COMPUTE_OPTIMIZE_GPU: (create_compute_profile_hooks("compute_optimize", compute_optimize_gpu), None                   ),
     }
 
     def check_precondition(self, ctx: Union[GpuTaskContext, LocalTaskContext]) -> bool:

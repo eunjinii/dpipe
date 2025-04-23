@@ -29,6 +29,8 @@ from tspipe.profiler import Operation, ProfilerDelegateWorker, profile_init
 from tspipe.scheduler import TSPipeScheduler
 from tspipe.utils import get_shape, verify_module
 
+from profiler_utils import init_gpu_task_profiler, stop_gpu_task_profiler
+
 BATCH_FEED_THESH = 4
 
 Tensors = Tuple[torch.Tensor, ...]
@@ -49,10 +51,10 @@ class TSPipeMode(Enum):
 
 class TSPipe():
     def __init__(self,
-                 module_online: torch.nn.Sequential,
-                 module_target: torch.nn.Sequential,
-                 module_predictor: Optional[torch.nn.Sequential],
-                 optimizer: torch.optim.Optimizer,
+                 module_online: torch.nn.Sequential, # student model
+                 module_target: torch.nn.Sequential, # teacher model
+                 module_predictor: Optional[torch.nn.Sequential], # predictor model <- used for self-supervised learning
+                 optimizer: torch.optim.Optimizer, 
                  loss_fn: Callable,
                  target_update_fn: Optional[Callable],
                  momentum: float,
@@ -99,6 +101,9 @@ class TSPipe():
         # assuming all nodes have the same number of GPUs
         Log.v(f"Using {self.num_nodes} nodes x {self.num_devices} GPUs = {self.num_nodes*self.num_devices}")
         Log.v(self.config)
+        
+        # self.max_step_profiling = self.config['train']['max_step_profiling']
+        self.max_step_profiling = None
         
         if self.num_nodes*self.num_devices != len(self.config['model_split']['online']):
             raise ValueError(f"The number of GPUs and the number of partitions must match.")
@@ -167,15 +172,15 @@ class TSPipe():
         self.task_scheduler = TSPipeScheduler(self.config, self.batch_q, self.num_partitions)
 
         # build optimizer map
-        param_partitition_map = {}
+        param_partitition_map = {}  # self.partitions_online: torch.nn.Sequential로 감싼 모듈 파티션 리스트. 를 딕셔너리로 변환
         for partition_id, partition in enumerate(self.partitions_online):
             for param_id, param in enumerate(partition.parameters()):
                 param_partitition_map[param] = param_id, partition_id
         optimizer_pg_param_map = [defaultdict(set) for _ in range(self.num_partitions)]
-        for pg_id, pg in enumerate(self.optimizer.param_groups):
+        for pg_id, pg in enumerate(self.optimizer.param_groups): # optimizer가 관리하는 parameter group 리스트
             for param in pg['params']:
                 param_id, partition_id = param_partitition_map[param]
-                optimizer_pg_param_map[partition_id][pg_id].add(param_id)
+                optimizer_pg_param_map[partition_id][pg_id].add(param_id) #  각 파티션 별로 어떤 parameter group이 있고, 거기에 어떤 parameter ID들이 있는지
         optimizer_pg_param_map = [{k: list(v) for k, v in itm.items()} for itm in optimizer_pg_param_map]
         del param_partitition_map
             
@@ -206,7 +211,9 @@ class TSPipe():
             self.model_out_channels.append(self.comm.create_channel(f'model_out_{i}', self.num_partitions - 1))
             log_channels.append(self.comm.create_channel(f'log_{i}', self.num_partitions - 1))
         self.comm.create_channel_mux('log', *log_channels)
-        self.profiler_delegate_worker = ProfilerDelegateWorker(DistributedQueue(None, self.comm.rank, 'log'))
+        
+        # self.profiler_delegate_worker = ProfilerDelegateWorker(DistributedQueue(None, self.comm.rank, 'log'))
+        init_gpu_task_profiler(output_dir="profiling_logs", filename="gpu_task_summary.txt")
 
         # barrier to wait other workers
         self.comm.wait_ready()
@@ -215,7 +222,6 @@ class TSPipe():
         lst_local_context = TaskContext.create_local_contexts(self.num_partitions, self.num_ubatches, self.num_bwd_ubatches, self.comm, self.config)
         self.local_worker = LocalWorker(lst_local_context)
         
-
         for i in range(0, self.num_partitions):
             self.comm.send(f'init_config_{i}', self.args)
             self.comm.send(f'init_config_{i}', self.config)
@@ -252,12 +258,12 @@ class TSPipe():
     def _thread_scheduler(self):
         self.running = PipelineRunState.RUNNING
         self.processed_batch_idx = 1
-        set_terminated_partition = set()
+        set_terminated_partition = set() # self.num_partitions와 같아지면 종료 (모든 partition이 종료되면)
         gpipe_emulation_enabled = self.config['gpipe_emulation']['enabled']
         num_skip_initial_staleness = self.config['optimizer']['num_skip_initial_staleness']
         epoch = 0
 
-        for schedules in self.task_scheduler.schedule_generator():
+        for schedules in self.task_scheduler.schedule_generator(): # 한 사이클의 작업들 리스트가 training 끝날 때까지 무한생성
             if len(set_terminated_partition) == self.num_partitions:
                 Log.v("Finishing scheduling loop, since termination signal is sent to everyone")
                 self.running = PipelineRunState.STOPPED
@@ -266,7 +272,7 @@ class TSPipe():
                 Log.v("Stopping Thread Scheduler")
                 return
 
-            for sched in schedules:
+            for sched in schedules: # 4개 리스트. 한 사이클 동안 각 파티션이 무슨 작업을 할지
                 if sched is not None:
                     is_target = sched.is_target
                     terminate = False
@@ -395,7 +401,11 @@ class TSPipe():
         """Feed new dataset to pipeline."""
         assert self.running != PipelineRunState.PENDING_STOP
         assert self.rank == 0, "Must be primary to feed batch"
-        
+
+        if self.batch_q.next_id >= self.max_step_profiling:
+            Log.i(f"[feed] Max step {self.max_step_profiling} reached. Skipping further feed.")
+            return None
+
         # sanity check
         if torch.is_tensor(view_1):
             batch_ops.check(view_1)
@@ -417,8 +427,14 @@ class TSPipe():
         if self.running == PipelineRunState.STOPPED:
             self.start_pipeline()
 
+        torch.cuda.profiler.start()
+        
         # inject batches to batch_q and wait for the loss
         for view_m1, view_m2 in zip(minibatches_view_m1, minibatches_view_m2):
+            if self.batch_q.next_id >= self.max_step_profiling:
+                Log.i(f"[feed] Max step {self.max_step_profiling} reached. Skipping further feed.")
+                return None
+
             batches_1 = self.scatter_gather_fn.scatter(view_m1.tensor_or_tensors, self.num_ubatches)
             batches_2 = self.scatter_gather_fn.scatter(view_m2.tensor_or_tensors, self.num_ubatches)
 
@@ -455,6 +471,10 @@ class TSPipe():
         Log.v("Issued stop here!")
         self.running = PipelineRunState.PENDING_STOP
         self.batch_q.stop()
+        
+        for p_id in range(self.num_partitions):
+            task_terminate = GpuTask(TaskType.TASK_TERMINATE, 0, 0, 0, p_id, False)
+            self.schedule_task(task_terminate)
 
         task_terminate = GpuTask(TaskType.TASK_TERMINATE, 0, 0, 0, -1, False)
         Log.v(f"Issuing termination to CPU partition")
@@ -463,6 +483,9 @@ class TSPipe():
         # wait for scheduler thread stop
         self.thread.join()
 
+        stop_gpu_task_profiler()
+        torch.cuda.profiler.stop()
+        
         for idx, channel in enumerate(self.model_out_channels):
             print(channel.name)
             new_state_dict = channel.recv()
@@ -472,12 +495,12 @@ class TSPipe():
         print("Terminating local_worker")
         self.local_worker.stop()
 
-        print("Terminating Log queue")
-        self.profiler_delegate_worker.join()
-        
+        # self.profiler_delegate_worker.join()
+
         print("Terminating GPU workers")
         for w in self.gpu_workers:
             w.join()
+        
         
         print("Terminating comm")
         self.comm.finish(False)

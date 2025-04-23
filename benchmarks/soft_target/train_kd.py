@@ -1,5 +1,7 @@
 from __future__ import absolute_import, division, print_function
 
+import torch.cuda.nvtx as nvtx
+
 import argparse
 import logging
 import os
@@ -259,28 +261,6 @@ def main():
             train(train_loader, nets, optimizer, criterions, epoch, writer)
 
         continue
-
-        # evaluate on testing set
-        logging.info('Testing the models......')
-        test_top1, test_top5 = test(test_loader, nets, criterions, epoch)
-
-        epoch_duration = time.time() - epoch_start_time
-        logging.info('Epoch time: {}s'.format(int(epoch_duration)))
-
-        # save model
-        is_best = False
-        if test_top1 > best_top1:
-            best_top1 = test_top1
-            best_top5 = test_top5
-            is_best = True
-        logging.info('Saving models......')
-        save_checkpoint({
-            'epoch': epoch,
-            'snet': snet.state_dict(),
-            'tnet': tnet.state_dict(),
-            'prec@1': test_top1,
-            'prec@5': test_top5,
-        }, is_best, args.save_root)
     if args.tspipe:        
         tspipe_trainer.stop()
 
