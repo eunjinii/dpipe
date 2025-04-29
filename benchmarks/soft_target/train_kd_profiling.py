@@ -79,7 +79,7 @@ parser.add_argument('--sf', type=float, default=1.0, help='scale factor for VID,
 parser.add_argument('--init_var', type=float, default=5.0, help='initial variance for VID')
 parser.add_argument('--att_f', type=float, default=1.0, help='attention factor of mid_channels for AFD')
 
-parser.add_argument('--max_step_profiling', type=int, default=15, help='maximum number of profiling steps')
+parser.add_argument('--max_step_profiling', type=int, default=100, help='maximum number of profiling steps')
 
 
 args, unparsed = parser.parse_known_args()
@@ -464,8 +464,10 @@ niter = 0
 def train_tspipe(tspipe_trainer, train_loader, nets, optimizer, criterions, epoch, writer):
     global niter
     pbar = tqdm(train_loader)
+    torch.cuda.profiler.start()
     for i, (img, target) in enumerate(pbar, start=1):
         if niter >= args.max_step_profiling:
+            torch.cuda.profiler.stop()
             break
 
         loss = tspipe_trainer.feed(img, img, target)

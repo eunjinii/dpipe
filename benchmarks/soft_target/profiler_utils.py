@@ -2,8 +2,11 @@ from typing import Optional
 from pathlib import Path
 from threading import Thread
 from queue import Queue
-from collections import defaultdict
+from collections import defaultdict, deque
 import pynvml as nvml
+import time
+import threading
+import torch.cuda.nvtx as nvtx
 
 class GpuTaskProfiler:
     def __init__(self, output_dir: str = "profiling_logs", filename: str = "gpu_task_summary.txt"):
@@ -74,116 +77,100 @@ def stop_gpu_task_profiler():
 
 def create_compute_profile_hooks(task_name, task_fn):
     def wrapped_fn(ctx, task):
-        import torch
-        import time
-        # import torch.cuda.nvtx as nvtx
-
-        # === One-time NVML init and handle caching ===
-        if not hasattr(wrapped_fn, "nvml_initialized"):
-            nvml.nvmlInit()
-            device_count = nvml.nvmlDeviceGetCount()
-            wrapped_fn.gpu_handles = [nvml.nvmlDeviceGetHandleByIndex(i) for i in range(device_count)]
-            wrapped_fn.nvml_initialized = True
-        
         # === NVTX tracing condition ===
-        # do_nvtx_trace = task.batch_id is not None and 6 <= task.batch_id <= 10
-        # if do_nvtx_trace:
-        #     label = (
-        #         f"Task={task_name:<20} | "
-        #         f"Batch={task.batch_id:<3} UBatch={task.ubatch_id:<2} | "
-        #         f"Partition={task.partition_id} Target={task.is_target} | "
-        #         f"GPU={ctx.device_id}"
-        #     )
-        #     nvtx.range_push(label)
+        do_nvtx_trace = task.batch_id is not None and 6 <= task.batch_id <= 10
+        if do_nvtx_trace:
+            label = (
+                f"Task={task_name:<20} | "
+                f"Batch={task.batch_id:<3} UBatch={task.ubatch_id:<2} | "
+                f"Partition={task.partition_id} Target={task.is_target} | "
+                f"GPU={ctx.device_id}"
+            )
+            nvtx.range_push(label)
         
         # === Timing setup ===
-        torch.cuda.synchronize()
-        start_time = time.time()
-        start = torch.cuda.Event(enable_timing=True)
-        end = torch.cuda.Event(enable_timing=True)
-        start.record()
+        # torch.cuda.synchronize()
+        # start_time = time.time()
+        # start = torch.cuda.Event(enable_timing=True)
+        # end = torch.cuda.Event(enable_timing=True)
+        # start.record()
 
         try:
             result = task_fn(ctx, task)
         except Exception as e:
             print(f"[GPU {ctx.device_id}] Exception during task {task_name}: {e}")
-            # if do_nvtx_trace:
-            #     nvtx.range_pop()
+            if do_nvtx_trace:
+                nvtx.range_pop()
             raise
 
-        end.record()
-        torch.cuda.synchronize()
-        # if do_nvtx_trace:
-        #     nvtx.range_pop()
+        # end.record()
+        # torch.cuda.synchronize()
+        # end_time = time.time()
+        if do_nvtx_trace:
+            nvtx.range_pop()
 
         # === Time and memory ===
-        start_time_str = f"{start_time:.6f}"
-        elapsed = start.elapsed_time(end)  # ms
-        mem = torch.cuda.memory_allocated(ctx.device_id) / (1024 ** 2)
-        max_mem = torch.cuda.max_memory_allocated(ctx.device_id) / (1024 ** 2)
+        # elapsed = start.elapsed_time(end)  # ms
+        # mem = torch.cuda.memory_allocated(ctx.device_id) / (1024 ** 2)
+        # max_mem = torch.cuda.max_memory_allocated(ctx.device_id) / (1024 ** 2)
 
-        if task.batch_id >= 6 and task.batch_id <= 10:
-            has_device_id = ctx.device_id in range(len(wrapped_fn.gpu_handles))
-            if has_device_id:
-            # === NVML metrics ===
-                handle = wrapped_fn.gpu_handles[ctx.device_id]
-                util = nvml.nvmlDeviceGetUtilizationRates(handle)
-                power = nvml.nvmlDeviceGetPowerUsage(handle) / 1000.0  # W
-                power_limit = nvml.nvmlDeviceGetPowerManagementLimit(handle) / 1000.0  # W
-                print(f"[GPU {ctx.device_id}] Task={task_name:<20} | Batch={task.batch_id:<3} UBatch={task.ubatch_id:<2} "
-                    f"| Partition={task.partition_id} Target={task.is_target} "
-                    f"| StartTime={start_time_str} | Time={elapsed:.2f} ms | Mem={mem:.2f} MB | MaxMem={max_mem:.2f} MB | GpuUtil={util.gpu}% | Power={power:.2f}/{power_limit:.2f}W")
-            else:
-                print(f"[GPU {ctx.device_id}] Task={task_name:<20} | Batch={task.batch_id:<3} UBatch={task.ubatch_id:<2} "
-                    f"| Partition={task.partition_id} Target={task.is_target} "
-                    f"| StartTime={start_time_str} | Time={elapsed:.2f} ms | Mem={mem:.2f} MB | MaxMem={max_mem:.2f} MB")
+        # if task.batch_id >= 6 and task.batch_id <= 10:
+        #     has_device_id = ctx.device_id in ['0','1','2','3',0,1,2,3]
 
-        #     print(f"[GPU {ctx.device_id}] Task={task_name:<20} | Batch={task.batch_id:<3} UBatch={task.ubatch_id:<2} "
-        #         f"| Partition={task.partition_id} Target={task.is_target} "
-        #         f"| StartTime={start_time_str} | Time={elapsed:.2f} ms | Mem={mem:.2f} MB | MaxMem={max_mem:.2f} MB | GpuUtil={util.gpu}% | Power={power:.2f}/{power_limit:.2f}W")
+        #     if has_device_id:
+        #      # === NVML metrics ===
+        #         handle = wrapped_fn.gpu_handles[ctx.device_id]
+        #         mem_info = nvml.nvmlDeviceGetMemoryInfo(handle)
+        #         mem_used_nvml = mem_info.used / 1024**2
+        #         mem_total_nvml = mem_info.total / 1024**2
+        #         avg_util = gpu_util_sampler.get_average_util(ctx.device_id, start_time, end_time)
+        #         avg_power = gpu_util_sampler.get_average_power(ctx.device_id, start_time, end_time)
 
-        # if gpu_task_profiler_instance is not None:
-        #     gpu_task_profiler_instance.log(
-        #         task_name, ctx.device_id, task.batch_id, task.ubatch_id,
-        #         task.partition_id, task.is_target, elapsed, mem, max_mem
-        #     )
+        #         print(f"[GPU {ctx.device_id}] Task={task_name:<20} | Batch={task.batch_id:<3} UBatch={task.ubatch_id:<2} "
+        #             f"| Partition={task.partition_id} Target={task.is_target} "
+        #             f"| StartTime={start_time:.6f} | Time={elapsed:.2f} ms | Mem={mem:.2f} MB | MaxMem={max_mem:.2f} MB | AvgGpuUtil={avg_util:.2f}% AvgPower={avg_power:.2f}W")
+        #     else:
+        #         print(f"[GPU {ctx.device_id}] Task={task_name:<20} | Batch={task.batch_id:<3} UBatch={task.ubatch_id:<2} "
+        #             f"| Partition={task.partition_id} Target={task.is_target} "
+        #             f"| StartTime={start_time:.6f} | Time={elapsed:.2f} ms | Mem={mem:.2f} MB | MaxMem={max_mem:.2f} MB")
 
         return result
     return wrapped_fn
 
+class GpuUtilSampler:
+    def __init__(self, interval=0.01, maxlen=5000):
+        self.interval = interval
+        self.running = False
+        self.data = deque(maxlen=maxlen)  # (timestamp, device_id, util, power)
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        nvml.nvmlInit()
+        self.handles = [nvml.nvmlDeviceGetHandleByIndex(i) for i in range(nvml.nvmlDeviceGetCount())]
 
-# class GPUUtilLogger:
-#     def __init__(self, interval=0.1, output_file="gpu_utilization_log.csv"):
-#         self.interval = interval
-#         self.output_file = output_file
-#         self.running = False
-#         self.thread = threading.Thread(target=self._log_gpu_util)
-    
-#     def start(self):
-#         # nvmlInit()
-#         nvml.nvmlInit()
-#         self.running = True
-#         with open(self.output_file, "w") as f:
-#             f.write("timestamp,gpu_id,utilization_gpu(%),utilization_mem(%),memory_used_MB,memory_total_MB\n")
-#         self.thread.start()
+    def _run(self):
+        while self.running:
+            timestamp = time.time()
+            for i, handle in enumerate(self.handles):
+                util = nvml.nvmlDeviceGetUtilizationRates(handle)
+                power = nvml.nvmlDeviceGetPowerUsage(handle) / 1000.0
+                self.data.append((timestamp, i, util.gpu, power))
+            time.sleep(self.interval)
 
-#     def _log_gpu_util(self):
-#         num_gpus = nvml.nvmlDeviceGetCount()
-#         while self.running:
-#             timestamp = time.time()
-#             with open(self.output_file, "a") as f:
-#                 for gpu_id in range(num_gpus):
-#                     handle = nvml.nvmlDeviceGetHandleByIndex(gpu_id)
-#                     util = nvml.nvmlDeviceGetUtilizationRates(handle)
-#                     power = nvml.nvmlDeviceGetPowerUsage(handle) / 1000.0 # W to kW
-#                     power_limit = nvml.nvmlDeviceGetPowerManagementLimit(handle) / 1000.0 # W to kW
-#                     mem_info = nvml.nvmlDeviceGetMemoryInfo(handle)
-#                     f.write(f"{timestamp:.4f},{gpu_id},{util.gpu},{util.memory},{mem_info.used / 1024**2:.2f},{mem_info.total / 1024**2:.2f},{power},{power_limit}\n")
-# # file1.write('{datetime.datetime.now().time()}, gpu{i}, {util.gpu}%. {util.memory}%, {memory_info.used >> 20}Mib/{memory_info.total >> 20}Mib, {power}W/{power_limit}W, {temp}C, {clock}mz\n'
+    def start(self):
+        self.running = True
+        self.thread.start()
 
-#             time.sleep(self.interval)
+    def stop(self):
+        self.running = False
+        self.thread.join()
 
-#     def stop(self):
-#         self.running = False
-#         self.thread.join()
-#         nvml.nvmlShutdown()
+    def get_average_util(self, device_id, start, end):
+        samples = [u for t, i, u, _ in self.data if i == device_id and start <= t <= end]
+        return sum(samples) / len(samples) if samples else 0.0
+
+    def get_average_power(self, device_id, start, end):
+        samples = [p for t, i, _, p in self.data if i == device_id and start <= t <= end]
+        return sum(samples) / len(samples) if samples else 0.0
+
+# Global instance
+# gpu_util_sampler = GpuUtilSampler()
+# gpu_util_sampler.start()

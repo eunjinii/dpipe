@@ -29,8 +29,6 @@ from tspipe.profiler import Operation, ProfilerDelegateWorker, profile_init
 from tspipe.scheduler import TSPipeScheduler
 from tspipe.utils import get_shape, verify_module
 
-from profiler_utils import init_gpu_task_profiler, stop_gpu_task_profiler
-
 BATCH_FEED_THESH = 4
 
 Tensors = Tuple[torch.Tensor, ...]
@@ -213,7 +211,7 @@ class TSPipe():
         self.comm.create_channel_mux('log', *log_channels)
         
         # self.profiler_delegate_worker = ProfilerDelegateWorker(DistributedQueue(None, self.comm.rank, 'log'))
-        init_gpu_task_profiler(output_dir="profiling_logs", filename="gpu_task_summary.txt")
+        # init_gpu_task_profiler(output_dir="profiling_logs", filename="gpu_task_summary.txt")
 
         # barrier to wait other workers
         self.comm.wait_ready()
@@ -483,7 +481,7 @@ class TSPipe():
         # wait for scheduler thread stop
         self.thread.join()
 
-        stop_gpu_task_profiler()
+        # stop_gpu_task_profiler()
         torch.cuda.profiler.stop()
         
         for idx, channel in enumerate(self.model_out_channels):
