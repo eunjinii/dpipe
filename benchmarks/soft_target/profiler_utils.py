@@ -7,6 +7,7 @@ import pynvml as nvml
 import time
 import threading
 import torch.cuda.nvtx as nvtx
+import torch
 
 class GpuTaskProfiler:
     def __init__(self, output_dir: str = "profiling_logs", filename: str = "gpu_task_summary.txt"):
@@ -102,38 +103,26 @@ def create_compute_profile_hooks(task_name, task_fn):
             if do_nvtx_trace:
                 nvtx.range_pop()
             raise
+        if do_nvtx_trace:
+            nvtx.range_pop()
 
         # end.record()
         # torch.cuda.synchronize()
         # end_time = time.time()
-        if do_nvtx_trace:
-            nvtx.range_pop()
 
-        # === Time and memory ===
-        # elapsed = start.elapsed_time(end)  # ms
-        # mem = torch.cuda.memory_allocated(ctx.device_id) / (1024 ** 2)
-        # max_mem = torch.cuda.max_memory_allocated(ctx.device_id) / (1024 ** 2)
+        if task.batch_id >= 6 and task.batch_id <= 10:
+            has_device_id = ctx.device_id in ['0','1','2','3', 0, 1, 2, 3]
+            if has_device_id:
+                mem = torch.cuda.memory_allocated(ctx.device_id) / (1024 ** 2)
+                max_mem = torch.cuda.max_memory_allocated(ctx.device_id) / (1024 ** 2)
+                # Start,End,Duration,task,batch,ubatch,partition,target,gpu
+                print(f'{task_name},{task.batch_id},{task.ubatch_id},{task.partition_id},{task.is_target},{ctx.device_id},{mem},{max_mem}')
+            else:
+                print(f'{task_name},{task.batch_id},{task.ubatch_id},{task.partition_id},{task.is_target},{ctx.device_id}')
 
-        # if task.batch_id >= 6 and task.batch_id <= 10:
-        #     has_device_id = ctx.device_id in ['0','1','2','3',0,1,2,3]
-
-        #     if has_device_id:
-        #      # === NVML metrics ===
-        #         handle = wrapped_fn.gpu_handles[ctx.device_id]
-        #         mem_info = nvml.nvmlDeviceGetMemoryInfo(handle)
-        #         mem_used_nvml = mem_info.used / 1024**2
-        #         mem_total_nvml = mem_info.total / 1024**2
-        #         avg_util = gpu_util_sampler.get_average_util(ctx.device_id, start_time, end_time)
-        #         avg_power = gpu_util_sampler.get_average_power(ctx.device_id, start_time, end_time)
-
-        #         print(f"[GPU {ctx.device_id}] Task={task_name:<20} | Batch={task.batch_id:<3} UBatch={task.ubatch_id:<2} "
-        #             f"| Partition={task.partition_id} Target={task.is_target} "
-        #             f"| StartTime={start_time:.6f} | Time={elapsed:.2f} ms | Mem={mem:.2f} MB | MaxMem={max_mem:.2f} MB | AvgGpuUtil={avg_util:.2f}% AvgPower={avg_power:.2f}W")
-        #     else:
         #         print(f"[GPU {ctx.device_id}] Task={task_name:<20} | Batch={task.batch_id:<3} UBatch={task.ubatch_id:<2} "
         #             f"| Partition={task.partition_id} Target={task.is_target} "
         #             f"| StartTime={start_time:.6f} | Time={elapsed:.2f} ms | Mem={mem:.2f} MB | MaxMem={max_mem:.2f} MB")
-
         return result
     return wrapped_fn
 
