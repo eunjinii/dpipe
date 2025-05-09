@@ -30,7 +30,7 @@ def get_flattened_student_layers(model: nn.Module):
 
     return list(layers.items()) 
 
-def get_flattened_teacher_layers(model: ViTForImageClassification):
+def get_flattened_teacher_layers(model: ViTForImageClassification) -> list[tuple[str, nn.Module]]:
     vit = model.vit
     encoder = vit.encoder
 

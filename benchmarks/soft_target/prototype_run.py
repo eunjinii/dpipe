@@ -8,6 +8,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 import wandb
 import time
+import argparse
 
 from tqdm import tqdm
 from transformers import ViTForImageClassification
@@ -22,23 +23,6 @@ torch.manual_seed(seed)
 np.random.seed(seed)
 random.seed(seed)
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-
-wandb.init(
-    project="vit-kd-pipeline",
-    entity="eunjin-lee", 
-    name=f"vit_kd_i1000_{time.strftime('%Y%m%d_%H%M%S')}",
-    config={
-        "epochs": 50,
-        "batch_size": 256,
-        "learning_rate": 6e-4,
-        "weight_decay": 0.05,
-        "temperature": 4.0,
-        "alpha": 0.5,
-        "model_teacher": "google/vit-base-patch16-224",
-        "model_student": "vit-tiny",
-        "dataset": "imagenet2012"
-    }
-)
 
 def split(module_children: Iterable[torch.nn.Module], balance: List[int]) -> List[torch.nn.Sequential]:
     """
@@ -113,64 +97,91 @@ optimizer = torch.optim.AdamW(student_model.parameters(), lr=3e-4, weight_decay=
 # ----------------------------
 # Evaluation
 # ----------------------------
-def evaluate(model, dataloader):
-    model.eval()
-    correct, total = 0, 0
-    with torch.no_grad():
-        for x, y in dataloader:
-            x, y = x.to(device), y.to(device)
-            preds = model(x).argmax(dim=1)
-            correct += (preds == y).sum().item()
-            total += y.size(0)
-    acc = correct / total
-    print(f"[Eval] Accuracy: {acc * 100:.2f}%")
-    wandb.log({"val/accuracy": acc * 100, "epoch": epoch})
-    model.train()
+
 
 # ----------------------------
 # Training Loop
 # ----------------------------
-save_path = "checkpoint/student_vit_i2012_e50_naive.pt"
-try:
-    for epoch in range(50):
-        epoch_loader = tqdm(train_loader, desc=f"Epoch {epoch}", unit="batch")
-        for step, (x, y) in enumerate(epoch_loader):
-            x, y = x.to(device), y.to(device)
+def run_naive_kd(epochs:int = 50):
+    save_path = f"checkpoint/vittiny_i1000_e{epochs}_naive_{time.strftime('%Y%m%d_%H%M%S')}"
+    
+    def evaluate(model, dataloader):
+        model.eval()
+        correct, total = 0, 0
+        with torch.no_grad():
+            for x, y in dataloader:
+                x, y = x.to(device), y.to(device)
+                preds = model(x).argmax(dim=1)
+                correct += (preds == y).sum().item()
+                total += y.size(0)
+        acc = correct / total
+        print(f"[Eval] Accuracy: {acc * 100:.2f}%")
+        wandb.log({"val/accuracy": acc * 100})
+        model.train()
+        
+    try:
+        for epoch in range(epochs):
+            epoch_loader = tqdm(train_loader, desc=f"Epoch {epoch}", unit="batch")
+            for step, (x, y) in enumerate(epoch_loader):
+                x, y = x.to(device), y.to(device)
 
-            start_time = time.time()
-            with torch.no_grad():
-                teacher_logits = teacher_model(x).logits
-                teacher_preds = teacher_logits.argmax(dim=1)
-                teacher_acc = (teacher_preds == y).float().mean().item()
+                start_time = time.time()
+                with torch.no_grad():
+                    teacher_logits = teacher_model(x).logits
+                    teacher_preds = teacher_logits.argmax(dim=1)
+                    teacher_acc = (teacher_preds == y).float().mean().item()
 
-            student_logits = student_model(x)
-            loss = kd_loss(student_logits, teacher_logits, y)
+                student_logits = student_model(x)
+                loss = kd_loss(student_logits, teacher_logits, y)
 
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(student_model.parameters(), max_norm=1.0)
-            optimizer.step()
-            optimizer.zero_grad()
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(student_model.parameters(), max_norm=1.0)
+                optimizer.step()
+                optimizer.zero_grad()
 
-            duration = time.time() - start_time
+                duration = time.time() - start_time
 
-            if step % 50 == 0:
-                student_acc = (student_logits.argmax(dim=1) == y).float().mean().item()
-                print(f"[Epoch {epoch} Step {step}] Loss: {loss.item():.4f} | Student Acc: {student_acc * 100:.2f}% | Teacher Acc: {teacher_acc * 100:.2f}% | Time: {duration:.2f}s")
-                wandb.log({"epoch": epoch, "step": step, "train/loss": loss.item(), "train/student_acc": student_acc * 100, "train/teacher_acc": teacher_acc * 100, "train/step_time_sec": duration})
+                if step % 50 == 0:
+                    student_acc = (student_logits.argmax(dim=1) == y).float().mean().item()
+                    print(f"[Epoch {epoch} Step {step}] Loss: {loss.item():.4f} | Student Acc: {student_acc * 100:.2f}% | Teacher Acc: {teacher_acc * 100:.2f}% | Time: {duration:.2f}s")
+                    # wandb.log({"epoch": epoch, "step": step, "train/loss": loss.item(), "train/student_acc": student_acc * 100, "train/teacher_acc": teacher_acc * 100, "train/step_time_sec": duration})
 
-        evaluate(student_model, val_loader)
+            evaluate(student_model, val_loader)
 
-except Exception as e:
-    raise e
+    except Exception as e:
+        save_path = save_path + '_temp'
+        print(f"[Error] Exception occurred: {e}. Saving temporary checkpoint...")
+        raise e
 
-finally:
-    print(f"[Saving model to {save_path} ...")
-    torch.save(student_model.state_dict(), f'{save_path}_temp')
-    wandb.save(f'{save_path}_temp')
-    wandb.finish()
-    print("Model saved. Cleanup complete.")
+    finally:
+        if not os.path.exists('checkpoint/'):
+            os.makedirs('checkpoint/')
+        print(f"Saving model to {save_path}.pt ...")
+        torch.save(student_model.state_dict(), f'{save_path}.pt')
+        # wandb.save(f'{save_path}.pt')
+        # wandb.finish()
+        print("Model saved. Cleanup complete.")
 
-torch.save(student_model.state_dict(), "prototype_checkpoint/student_vit_i2012_e50_naive.pt")
-wandb.save("student_vit_i2012_e50_naive.pt")
-wandb.finish()
-print("Finished KD training on ImageNet 100k.")
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Run naive KD training.")
+    parser.add_argument('--epochs', type=int, default=50, help='Number of training epochs')
+    args = parser.parse_args()
+
+    # wandb.init(
+    #     project="vit-kd-pipeline",
+    #     entity="eunjin-lee", 
+    #     name=f"vit_kd_i1000_{time.strftime('%Y%m%d_%H%M%S')}",
+    #     config={
+    #         "epochs": args.epochs,
+    #         "batch_size": 256,
+    #         "learning_rate": 6e-4,
+    #         "weight_decay": 0.05,
+    #         "temperature": 4.0,
+    #         "alpha": 0.5,
+    #         "model_teacher": "google/vit-base-patch16-224",
+    #         "model_student": "vit-tiny",
+    #         "dataset": "imagenet2012"
+    #     }
+    # )
+
+    run_naive_kd(epochs=args.epochs)

@@ -363,6 +363,7 @@ def new_schedule_repeat(devices, batch_index, micro_idx, is_target, view_idx, op
     grad_view_idx = [0 for i in range(num_devices)]
     grad_micro_idx = [2 * num_batches - 1 for i in range(num_devices)]
     reset = False
+
     for bat_id in range(8 * num_batches + optimize_len):
         schedule = []
         dependency = None
@@ -578,10 +579,10 @@ class TSPipeScheduler():
         # Staleness 허용이 끝난 후, 정상적인 pipeline scheduling 시작
         # micro_idx, is_target, view_idx, optimize 상태 변수를 기반으로 초기 스케줄 구성
         micro_idx, view_idx, is_target, optimize = [0] * n, [0] * n, [0] * n, [0] * n
-        batch_count = []
+        batch_count = [] # 각 파티션별로 forward/backward 작업이 몇 번 수행되었는지 카운트
         for i in range(num_devices):
             batch_count.append(-i)
-        
+
         # forward-only warm-up (적재)
         schedule = schedule_start(n, batch_index, micro_idx, is_target, view_idx, optimize_len)
         for sched in schedule:

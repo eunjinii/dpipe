@@ -438,7 +438,7 @@ def compute_forward(ctx: 'GpuTaskContext', task: 'GpuTask'):
     if ubatch.data is None:
         return
     assert task.batch_id == ubatch.batch_id and task.ubatch_id == ubatch.ubatch_id and \
-        task.is_target == ubatch.is_target and task.view_id == task.view_id, f"{task} must match {ubatch}"
+        task.is_target == ubatch.is_target and task.view_id == ubatch.view_id, f"{task} must match {ubatch}"
     batch = ubatch.data
 
     model_ver = ctx.device_state.current_target_model_id if task.is_target else ctx.device_state.current_online_model_id
