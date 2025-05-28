@@ -12,7 +12,18 @@ def vit_tiny(num_classes=1000, img_size=224, **kwargs):
     model.default_cfg = _cfg()
     return model
 
-def get_flattened_student_layers(model: nn.Module):
+def get_named_blocks(model: nn.Module):
+    layers = OrderedDict()
+    block_prefix = "block_"
+    for name, module in model.named_children():
+        if isinstance(module, nn.Sequential) or hasattr(module, '__getitem__'):
+            for i, submodule in enumerate(module):
+                layers[f"{block_prefix}{i}"] = submodule
+        else:
+            layers[name] = module
+    return list(layers.items())
+
+def get_flattened_vit(model: nn.Module):
     layers = OrderedDict()
 
     # 1. Patch embedding

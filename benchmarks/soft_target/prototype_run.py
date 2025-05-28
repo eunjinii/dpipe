@@ -16,7 +16,7 @@ from typing import Iterable, List, cast
 from collections import OrderedDict
 
 from prototype_dataset import get_dataloaders
-from prototype_utils import vit_tiny, get_flattened_student_layers, get_flattened_teacher_layers
+from prototype_utils import vit_tiny, get_flattened_vit, get_flattened_teacher_layers
 
 seed = 42
 torch.manual_seed(seed)
@@ -65,7 +65,7 @@ teacher_model.eval()
 
 student_model = vit_tiny().to(device)
 student_model.train()
-# flattened_student = get_flattened_student_layers(student_model)
+# flattened_student = get_flattened_vit(student_model)
 # partition_student = split(flattened_student, [4, 4, 4, 5])
 
 

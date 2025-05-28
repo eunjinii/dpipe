@@ -26,7 +26,7 @@ from tspipe.gpu_task import GpuTask, TaskType
 from tspipe.gpu_worker import GpuWorker, LocalWorker
 from tspipe.logger import Log
 from tspipe.profiler import Operation, ProfilerDelegateWorker, profile_init
-# from tspipe.scheduler import TSPipeScheduler
+from tspipe.scheduler import TSPipeScheduler
 from tspipe.prototype_scheduler import TSPipeSchedulerKD
 from tspipe.utils import get_shape, verify_module
 
