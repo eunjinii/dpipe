@@ -59,7 +59,7 @@ class ResNetBase(SequentialableModel):
 			self.resnet = models.resnet152(pretrained=False)
 		else:
 			raise NotImplementedError()
-		print(self.resnet)
+		# print(self.resnet)
 
 		# update FC layer
 		in_features = list(self.resnet.children())[-1].in_features

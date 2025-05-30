@@ -2,44 +2,41 @@
 # to be used by a partitioning optimizer.
 
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
 import torch.backends.cudnn as cudnn
 import torchvision.transforms as transforms
-import torchmodules.torchsummary as torchsummary
 import torchmodules.torchprofiler as torchprofiler
 import os
 import time
 import sys
+import numpy as np
 
 from functools import partial
-from collections import OrderedDict
 
 import dataset.datasets as small_datasets
 from models.factory import create_model
 from utils import load_pretrained_model
-from kd_losses import SoftTarget
 from tspipe.batch_ops import defaultScatterGatherFn
-from prototype_utils import get_named_blocks, get_flattened_vit, get_flattened_teacher_layers
 
 tnet = create_model('vit_large', num_class=100, image_size=224)
 checkpoint = torch.load('./results/base/base-i100-vit-large/model_best.pth.tar', 'cpu')
 load_pretrained_model(tnet, checkpoint['net'])
+if not isinstance(tnet, torch.nn.Sequential):
+    tnet = tnet.to_sequential()
 tnet.cuda()
-
+    
 snet = create_model('resnet152', num_class=100, image_size=224)
 checkpoint = torch.load('./results/base/base-i100-resnet152/initial_r152.pth.tar', 'cpu')
 load_pretrained_model(snet, checkpoint['net'])
+if not isinstance(snet, torch.nn.Sequential):
+    snet = snet.to_sequential()
 snet.cuda()
 
-
-# criterion = (SoftTarget(T=4.0), torch.nn.CrossEntropyLoss().cuda())
 optimizer = torch.optim.SGD(snet.parameters(), lr=0.1,
                             momentum=0.9,
                             weight_decay=1e-4,
                             nesterov=True)
 
-# print(snet)
 cudnn.benchmark = True
 
 dataset = small_datasets.ImageNet100
@@ -85,129 +82,109 @@ def kd_loss(student_logits, teacher_logits, labels, alpha=0.5, temperature=4.0):
     ce = F.cross_entropy(student_logits, labels)
     return alpha * kd + (1 - alpha) * ce
 
+NUM_EPOCHS = 1 
 IS_VERBOSE = True # FIXME
+NUM_MICROBATCHES = 4
+NUM_STEPS_TO_PROFILE = 10  # profile 100 steps or minibatches
+TARGET_MICROBATCH_START = 2 # < NUM_STEPS_TO_PROFILE * NUM_MICROBATCHES, microbatch chunks to profile
+TARGET_MICROBATCH_END = 2 # < NUM_STEPS_TO_PROFILE * NUM_MICROBATCHES, microbatch chunks to profile
 
 def profile_train(train_loader, tnet, snet, optimizer, profile_target, microbatch_chunks=4):
-    batch_time_meter = AverageMeter()
-    data_time_meter = AverageMeter()
-    NUM_STEPS_TO_PROFILE = 3  # profile 100 steps or minibatches
-    profile_target_model = tnet if profile_target == 'tnet' else snet
+    mini_times_meter = AverageMeter()
+    micro_times_meter = AverageMeter()
 
-    # switch to train mode
+    profile_target_model = tnet if profile_target == 'tnet' else snet
     tnet.eval()
     snet.train()
 
-    layer_timestamps = []
-    data_times = []
-
-    iteration_timestamps = []
-    opt_step_timestamps = []
-    data_timestamps = []
-
-    start_time = time.time()
-    for step, minibatches in enumerate(train_loader):
-        data_pid = os.getpid()
-        data_time = time.time() - start_time
-        data_time_meter.update(data_time)
-
-        with torchprofiler.Profiling(profile_target_model, module_whitelist=[]) as batch_p:
-            microbatches = defaultScatterGatherFn.scatter(minibatches, chunks=microbatch_chunks)
-
-            optimizer.zero_grad()
-            accumulated_loss = 0.0
-
-            for micro_x, micro_y in microbatches:
-                micro_x,micro_y = micro_x.cuda(), micro_y.cuda()
-
-                with torch.no_grad():
-                    t_logits = tnet(micro_x).detach()
-                
-                s_logits = snet(micro_x)  # shape: [B, C]
-                assert t_logits.shape == s_logits.shape
-
-                loss = kd_loss(s_logits, t_logits, micro_y)
-                loss.backward()
-                accumulated_loss += loss.item()
-                print(f"[Step {step}] Loss: {loss.item():.4f}")
-                
-            torch.nn.utils.clip_grad_norm_(snet.parameters(), max_norm=1.0)
-            optimizer_step_start = time.time()
-            optimizer.step()
-
-            end_time = time.time()
-            iteration_time = end_time - start_time
-            batch_time_meter.update(iteration_time)
-            print(f"[Step {step}] Avg microbatch loss: {accumulated_loss / microbatch_chunks:.4f}")
-            
-            if step > NUM_STEPS_TO_PROFILE:
-                break
-
-        layer_timestamps.append(batch_p.processed_times())
-        data_times.append(data_time)
-
-        # if IS_VERBOSE:
-        #     print('End-to-end time: {batch_time.val:.3f} s ({batch_time.avg:.3f} s)'.format(
-        #             batch_time=batch_time_meter))
-
-        iteration_timestamps.append({"start": start_time * 1000 * 1000,
-                                        "duration": iteration_time * 1000 * 1000})
-        opt_step_timestamps.append({"start": optimizer_step_start * 1000 * 1000,
-                                    "duration": (end_time - optimizer_step_start) * 1000 * 1000, "pid": os.getpid()})
-        data_timestamps.append({"start":  start_time * 1000 * 1000,
-                                "duration": data_time * 1000 * 1000, "pid": data_pid})
-        start_time = time.time()
-        print(f"[Step {step}] Data time: {data_time:.4f} s, Batch time: {iteration_time:.4f} s, Optimizer step time: {(end_time - optimizer_step_start):.4f} s")
-        
-    layer_times = []
-    total_accounted_time = 0.0
-    if IS_VERBOSE:
-        print("\n==========================================================")
-        print("Layer Type    Forward Time (ms)    Backward Time (ms)")
-        print("==========================================================")
-
-    for i in range(len(layer_timestamps[0])):
-        layer_type = str(layer_timestamps[0][i][0])
-        layer_forward_time_sum = 0.0
-        layer_backward_time_sum = 0.0
-
-        for j in range(len(layer_timestamps)):
-            layer_forward_time_sum += (layer_timestamps[j][i][2] / 1000)
-            layer_backward_time_sum += (layer_timestamps[j][i][5] / 1000)
-        layer_times.append((layer_type, layer_forward_time_sum / len(layer_timestamps),
-                                    layer_backward_time_sum / len(layer_timestamps)))
-        if IS_VERBOSE:
-            print(layer_times[-1][0], layer_times[-1][1], layer_times[-1][2])
-        total_accounted_time += (layer_times[-1][1] + layer_times[-1][2])
+    microbatch_profiles = []
     
+    for step, minibatches in enumerate(train_loader):
+        mini_start_time = time.time()
+        microbatches = defaultScatterGatherFn.scatter(minibatches, chunks=microbatch_chunks)
+        optimizer.zero_grad()
+        accumulated_loss = 0.0 # for logging
+
+        for ustep, (micro_x, micro_y) in enumerate(microbatches):
+            micro_start_time = time.time()
+            micro_x, micro_y = micro_x.cuda(), micro_y.cuda()
+
+            with torchprofiler.Profiling(profile_target_model, module_whitelist=[]) as micro_p:
+                with torch.no_grad():
+                    t_logits = tnet(micro_x)
+                s_logits = snet(micro_x)  # shape: [B, C]                
+                loss = kd_loss(s_logits, t_logits, micro_y) / microbatch_chunks
+                loss.backward() # Backward pass, gradients are accumulated in .grad buffers
+                accumulated_loss += loss.item() # for logging
+
+            micro_time = time.time() - micro_start_time
+            micro_times_meter.update(micro_time) # Not used in the final output, but useful for debugging
+            microbatch_profiles.append(micro_p.processed_times())
+
+        torch.nn.utils.clip_grad_norm_(snet.parameters(), max_norm=1.0)
+        optimizer.step()
+
+        mini_time = time.time() - mini_start_time
+        mini_times_meter.update(mini_time)
+        print(f"[Step {step}] Avg microbatch loss: {accumulated_loss / microbatch_chunks:.4f}")
+
+        if step > NUM_STEPS_TO_PROFILE:
+            break
+
+    num_micro_steps = len(microbatch_profiles)
+    num_layers = len(microbatch_profiles[0])
+    layer_profile = []
+    total_accounted_time = 0.0
+    
+    print(f"Total steps profiled: {num_micro_steps}, Total layers: {num_layers}")
+    
+    target_microbatch = microbatch_profiles[TARGET_MICROBATCH_START]
+    for i in range(num_layers):
+        layer = str(target_microbatch[i][0])
+        total_forward_time = sum(step[i][2] for step in microbatch_profiles) / 1000  # µs → ms
+        total_backward_time = sum(step[i][5] for step in microbatch_profiles if step[i][5] >= 0) / 1000  # only valid entries
+        input_size = target_microbatch[i][7]
+        output_size = target_microbatch[i][8]
+        num_param = target_microbatch[i][9]
+
+        avg_forward_time = total_forward_time / num_micro_steps
+        avg_backward_time = total_backward_time / num_micro_steps
+        total_accounted_time += avg_forward_time + avg_backward_time
+        
+        input_activ_size = int(np.prod(input_size)) * 4 if input_size is not None else 0
+        output_activ_size = int(np.prod(output_size)) * 4 if output_size is not None else 0
+
+        profiles = {
+            'layer': layer,
+            'forward_time': avg_forward_time,
+            'backward_time': avg_backward_time,
+            'input_size': input_size,
+            'output_size': output_size,
+            'num_param': num_param,
+            'input_activation_size': input_activ_size,
+            'output_activation_size': output_activ_size,
+        }
+        layer_profile.append(profiles)
+
     print("Total accounted time: %.3f ms" % total_accounted_time)
-    return layer_times, (sum(data_times) * 1000.0) / len(data_times)
+    return layer_profile, micro_times_meter
 
 print("Collecting profile...")
-for i, (model_input, _) in enumerate(train_loader):
-    model_input = model_input.cuda()
-    # print(get_named_blocks(tnet))
-    # sys.exit(0)
-    if i > 0:
+for epoch in range(NUM_EPOCHS):
+    # model_input = model_input.cuda()
+    if epoch > 0:
         break
-    t_summary = torchsummary.summary(model=tnet, module_whitelist=[], model_input=(model_input,),
-                                       verbose=False, device="cuda")
-    s_summary = torchsummary.summary(model=snet, module_whitelist=[], model_input=(model_input,),
-                                       verbose=False, device="cuda")
+    # t_summary = torchsummary.summary(model=tnet, module_whitelist=[], model_input=(model_input,),
+    #                                    verbose=True, device="cuda")
+    # s_summary = torchsummary.summary(model=snet, module_whitelist=[], model_input=(model_input,),
+    #                                    verbose=False, device="cuda")
+    t_layer_profile, t_micro_times_meter = profile_train(train_loader, tnet, snet, optimizer, profile_target='tnet')
+    s_layer_profile, s_micro_times_meter = profile_train(train_loader, tnet, snet, optimizer, profile_target='snet')
     
-    t_per_layer_times, t_data_time = profile_train(train_loader, tnet, snet, 
-                                                    optimizer, profile_target='tnet')
-    s_per_layer_times, s_data_time = profile_train(train_loader, tnet, snet,
-                                                    optimizer, profile_target='snet')
+    if IS_VERBOSE:
+        print("\n====================================================================================================")
+        print("Layer    Forward Time (ms)    Backward Time (ms)    Input Size    Output Size  Parameters")
+        print("====================================================================================================")
+        for i, layer in enumerate(t_layer_profile):
+            print(f"[Layer {i}]\t{layer['forward_time']:.3f} ms\t{layer['backward_time']:.3f} ms\t{layer['input_size']}\t{layer['output_size']}\t{layer['num_param']}")
 
-
-
-
-# $ export CUDA_VISIBLE_DEVICES=4,5,6,7
-# $ python train_kd.py \
-#          --img_root=/nas-ssd/datasets/imagenet2012/imagenet --save_root=./results/st/ \
-#          --t_model=./results/base/base-i100-vit-large/model_best.pth.tar \
-#          --s_init=./results/base/base-i100-resnet152/initial_r152.pth.tar \
-# 			   --kd_mode=st --lambda_kd=0.1 --t_name=vit_large --s_name=resnet152 \
-# 			   --T=4.0 --data_name=imagenet100 --num_class=100 --batch_size=16 \
-# 			   --tspipe-enable --tspipe-config=tspipe.yaml --num-node=1 --rank=0 --ip=localhost \
-# 			   --note=kd-run
