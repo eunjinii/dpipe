@@ -79,7 +79,7 @@ parser.add_argument('--sf', type=float, default=1.0, help='scale factor for VID,
 parser.add_argument('--init_var', type=float, default=5.0, help='initial variance for VID')
 parser.add_argument('--att_f', type=float, default=1.0, help='attention factor of mid_channels for AFD')
 
-parser.add_argument('--max_step_profiling', type=int, default=100, help='maximum number of profiling steps')
+parser.add_argument('--max_step_profiling', type=int, default=20, help='maximum number of profiling steps')
 
 
 args, unparsed = parser.parse_known_args()
@@ -289,8 +289,8 @@ def main():
             'prec@1': test_top1,
             'prec@5': test_top5,
         }, is_best, args.save_root)
-    if args.tspipe:
-        tspipe_trainer.stop()
+    # if args.tspipe:
+    #     tspipe_trainer.stop()
 
 
 def train_init(train_loader, nets, optimizer, criterions, total_epoch):

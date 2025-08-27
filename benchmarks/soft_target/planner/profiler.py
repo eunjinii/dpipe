@@ -11,6 +11,7 @@ import torchvision.transforms as transforms
 import torchmodules.torchprofiler as torchprofiler
 import numpy as np
 from functools import partial
+from tqdm import tqdm
 
 import dataset.datasets as small_datasets
 from models.factory import create_model
@@ -34,6 +35,7 @@ if not isinstance(snet, torch.nn.Sequential):
 snet.cuda()
 
 # print("Student model loaded: %s" % snet)
+# sys.exit(0)
 
 optimizer = torch.optim.SGD(snet.parameters(), lr=0.1,
                             momentum=0.9,
@@ -56,7 +58,7 @@ train_transform = transforms.Compose([
     ])
 train_loader = torch.utils.data.DataLoader(
     train_dataset(root='/nas-ssd/datasets/imagenet2012/imagenet', transform=train_transform),
-    batch_size=64, shuffle=True, num_workers=24, pin_memory=True)
+    batch_size=128, shuffle=True, num_workers=24, pin_memory=True)
 
 
 class AverageMeter(object):
@@ -87,9 +89,9 @@ def kd_loss(student_logits, teacher_logits, labels, alpha=0.5, temperature=4.0):
 
 NUM_EPOCHS = 1 
 IS_VERBOSE = True # FIXME
-NUM_MICROBATCHES = 1
-NUM_STEPS_TO_PROFILE = 10  # profile 100 steps or minibatches
-TARGET_MICROBATCH_START = 10 # < NUM_STEPS_TO_PROFILE * NUM_MICROBATCHES, microbatch chunks to profile
+NUM_MICROBATCHES = 3
+NUM_STEPS_TO_RUN = 3  # number of steps to profile
+TARGET_STEP = 2 # the step to analyze in detail
 
 def profile_train(train_loader, tnet, snet, optimizer, profile_target, microbatch_chunks=NUM_MICROBATCHES):
     mini_times_meter = AverageMeter()
@@ -99,15 +101,16 @@ def profile_train(train_loader, tnet, snet, optimizer, profile_target, microbatc
     tnet.eval()
     snet.train()
 
-    microbatch_profiles = []
-
-    for step, minibatches in enumerate(train_loader):
+    minibatch_profiles  = []
+    pbar = tqdm(train_loader)
+    for step, minibatches in enumerate(pbar):
         microbatches = defaultScatterGatherFn.scatter(minibatches, chunks=microbatch_chunks)
         
         mini_start_time = time.time()
         optimizer.zero_grad()
         accumulated_loss = 0.0 # for logging
 
+        microbatch_profiles = []
         for ustep, (micro_x, micro_y) in enumerate(microbatches):
             micro_x, micro_y = micro_x.cuda(), micro_y.cuda()
 
@@ -119,55 +122,62 @@ def profile_train(train_loader, tnet, snet, optimizer, profile_target, microbatc
                 loss.backward() # Backward pass, gradients are accumulated in .grad buffers
                 accumulated_loss += loss.item() # for logging
 
-            microbatch_profiles.append(micro_profiler.processed_times())
-
+            microbatch_profiles.append(micro_profiler.processed_results())
+        
+        minibatch_profiles.append(microbatch_profiles)
         torch.nn.utils.clip_grad_norm_(snet.parameters(), max_norm=1.0)
         optimizer.step()
 
         mini_time = time.time() - mini_start_time
         mini_times_meter.update(mini_time*1000)
-        print(f"[Step {step}] loss: {accumulated_loss:.4f}")
+        # print(f"[Step {step}] loss: {accumulated_loss:.4f}")
 
-        if step > NUM_STEPS_TO_PROFILE:
+        if step >= NUM_STEPS_TO_RUN:
             break
 
     print(f"[Info] Average mini-batch time: {mini_times_meter.avg:.3f} ms")
 
-    num_micro_steps = len(microbatch_profiles)
-    num_layers = len(microbatch_profiles[0])
+    num_layers = len(minibatch_profiles[0][0])
     layer_profile = []
-    
-    print(f"========== Total steps profiled: {num_micro_steps}, Total layers: {num_layers} ==========")
-    
-    target_microbatches = microbatch_profiles[TARGET_MICROBATCH_START:TARGET_MICROBATCH_START+10]    
+    target_minibatches = minibatch_profiles[1:]
+
+    print(f"========== Averaging over {NUM_STEPS_TO_RUN} steps ==========")
 
     for layer_idx in range(num_layers):
-        fwd_times = []
-        bwd_times = []
-        input_sizes = []
-        output_sizes = []
-        interm_sizes = []
-        param_sizes = []
+        fwd_times, bwd_times = [], []
+        input_sizes, output_sizes = [], []
+        interm_sizes, param_sizes = [], []
 
-        for step in target_microbatches:
-            layer_record = step[layer_idx]
-            forward_time_ms = layer_record[1] # Convert to ms
-            backward_time_ms = layer_record[3] if layer_record[3] >= 0 else 0  # Convert to ms, handle invalid entries
-            input_shape = layer_record[5]  # e.g., [4, 1024, 14, 14]
-            output_shape = layer_record[6]  # e.g., [4, 1024, 14, 14]
-            input_activation_size_kb = int(np.prod(input_shape)) * 4 / 1024 if input_shape is not None else 0 # assuming float32 (4 bytes) and convert to KB
-            output_activation_size_kb = int(np.prod(output_shape)) * 4 / 1024 if output_shape is not None else 0 # assuming float32 (4 bytes) and convert to KB
-            accum_activation_size_kb = layer_record[8] / 1024 # already in bytes
-            parameter_size_kb = layer_record[7] * 4 / 1024  # assuming float32 (4 bytes) and convert to KB
+        for step_microbatches in target_minibatches:
+            fwd_time_ms, bwd_time_ms = 0, 0
+            input_size_kb, output_size_kb = 0, 0
+            interm_size_kb, param_size_kb = 0, 0
+            for layer_record in step_microbatches:
+                if layer_idx >= len(layer_record):
+                    continue
+                layer = layer_record[layer_idx]
+                fwd_time_ms += layer[1]
+                bwd_time_ms += layer[2] if layer[2] >= 0 else 0
+
+                input_shape = layer[3]
+                output_shape = layer[4]
+
+                input_kb = int(np.prod(input_shape)) * 4 / 1024 if input_shape is not None else 0
+                output_kb = int(np.prod(output_shape)) * 4 / 1024 if output_shape is not None else 0
+                input_size_kb += input_kb
+                output_size_kb += output_kb
+
+                interm_size_kb = layer[6] / 1024
+                param_size_kb = layer[5] / 1024
             
-            fwd_times.append(forward_time_ms)
-            bwd_times.append(backward_time_ms)
-            input_sizes.append(input_activation_size_kb)
-            output_sizes.append(output_activation_size_kb)
-            interm_sizes.append(accum_activation_size_kb)
-            param_sizes.append(parameter_size_kb)
+            fwd_times.append(fwd_time_ms)
+            bwd_times.append(bwd_time_ms)
+            input_sizes.append(input_size_kb)
+            output_sizes.append(output_size_kb)
+            interm_sizes.append(interm_size_kb)
+            param_sizes.append(param_size_kb)
 
-        profiles = {
+        micro_accum_profiles = {
             'layer': f'layer{layer_idx}',
             'forward_time_ms': np.mean(fwd_times),
             'backward_time_ms': np.mean(bwd_times),
@@ -176,7 +186,8 @@ def profile_train(train_loader, tnet, snet, optimizer, profile_target, microbatc
             'accum_activation_size_kb': np.mean(interm_sizes),
             'parameter_size_kb': np.mean(param_sizes),
         }
-        layer_profile.append(profiles)
+        layer_profile.append(micro_accum_profiles)
+
 
     OUTPUT_DIR = './profile'
     os.makedirs(OUTPUT_DIR, exist_ok=True)
@@ -199,8 +210,14 @@ def profile_train(train_loader, tnet, snet, optimizer, profile_target, microbatc
 
 
 print("Collecting profile...")
+
+profile_start_time = time.perf_counter()
+
 t_layer_profile = profile_train(train_loader, tnet, snet, optimizer, profile_target='tnet')
 s_layer_profile = profile_train(train_loader, tnet, snet, optimizer, profile_target='snet')
+
+dp_duration = (time.perf_counter() - profile_start_time) * 1000
+print(f"\n[Info] Profile Duration of : {dp_duration:.3f} ms of {NUM_STEPS_TO_RUN} iterations\n")
 
 if IS_VERBOSE:
     print("\nTEACHER MODEL ========================================================================================================")

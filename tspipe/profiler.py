@@ -66,6 +66,10 @@ def profile_inject(r):
 
 
 def profile_init():
+    print("[DEBUG] profile_init: profiler =", current_profiler_container.profiler)
+    print("[DEBUG] profile_init: is_master =", is_master_process)
+    print("[DEBUG] profile_init: f is None =", current_profiler_container.profiler.f is None)
+
     if current_profiler_container.profiler is not None:
         if is_master_process and current_profiler_container.profiler.f is None:
             self = current_profiler_container.profiler
@@ -79,6 +83,7 @@ def profile_init():
                         a = self.profiler_message_queue.get()
                         ts, args, kwargs = a[0], a[1:], {}
                         s = self.profile_semantic(ts, *args, **kwargs)
+                        print(f"[DEBUG] Profiler saving: {s}")
                         self.f.write(s+"\n")
                     self.f.flush()
                     sleep(0.25)
@@ -100,6 +105,8 @@ class ProfilerDelegateWorker:
             log_out_queue = queue
             while True:
                 r = log_out_queue.get()
+                # print(f"[DEBUG] ProfilerDelegateWorker received: {r}")
+                
                 if r is None:
                     print("Terminating Log Delegate Queue")
                     break
@@ -110,8 +117,16 @@ class ProfilerDelegateWorker:
         self.thread.start()
 
     def join(self):
+        # self.thread.join()
+        print("[DEBUG] Sending STOP to ProfilerDelegateWorker")
         self.queue.put(None)
-        self.thread.join()
+        print("[DEBUG] STOP sent, joining profiler delegate thread")
+
+        self.thread.join(timeout=10)
+        if self.thread.is_alive():
+            print("[DEBUG] ProfilerDelegateWorker thread did NOT join gracefully")
+        else:
+            print("[DEBUG] ProfilerDelegateWorker thread joined successfully")
 
 
 class Operation:

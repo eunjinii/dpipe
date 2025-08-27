@@ -1,1 +1,0 @@
-{"_step":5099,"_wandb":{"runtime":223533},"step":5000,"train/loss":0.8450813293457031,"train/teacher_acc":81.25,"_timestamp":1.7462611010881817e+09,"_runtime":223532.481981512,"val/accuracy":55.348,"epoch":49,"train/step_time_sec":0.6495866775512695,"train/student_acc":70.703125}

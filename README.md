@@ -1,78 +1,99 @@
-# TSPipe: Learn from Teacher Faster with Pipelines
+# DPipe: Dynamic Programming-Based Model Partitioning for Efficient Knowledge Distillation Pipelines
 
-![TSPipe Overview](./image/tspipe.svg)
-
-## Benchmarks
-- Knowledge Distillation (KD)
-    - [Soft target](./benchmarks/soft_target)
-    - [Distilbert](./benchmarks/distilbert)
-- Momentum-network-based Self-Supervised Learning (SSL)
-    - [BYOL](./benchmarks/byol)
-    - [MoCo-v3](./benchmarks/moco-v3)
+**Author**: Eunjin Lee  
+**Date**: June 11, 2025
 
 
-## How to install
-Tested on Python 3.9.7 and PyTorch 1.12.0.
+## Overview
+This project introduces **DPipe**, a profiling-informed model partitioning algorithm designed to enhance the efficiency of **pipeline parallel training** for **Knowledge Distillation (KD)**. Unlike conventional partitioning approaches, our work considers the asymmetric execution characteristics of teacher–student pairs by independently profiling both models.
 
-1. Install dependencies
+### Key contributions:
+- **Profiling Module**: A lightweight PyTorch hook-based profiler that captures per-layer execution time, activation sizes, and parameter footprints.  
+- **StageTime Cost Model**: Estimates stage latency using both compute and bandwidth-aware transfer times.  
+- **Dynamic Programming Partitioning**: Optimizes pipeline partitioning to minimize imbalance while adhering to GPU memory constraints.
 
-    ```bash
-    conda create -n tspipe -y python=3.9
-    conda activate tspipe
-    conda install -y -c pytorch pytorch torchvision torchaudio cudatoolkit=11.3 tqdm tensorboard
-    conda install -y -c huggingface transformers psutil tensorboardX GitPython
-    pip install timm==0.4.9
-    ```
 
-2. Configure `/etc/hosts` to enable inter-node communication. **`/etc/host` must have the entry that relates its hostname to its IP address of the network interface used for inter-node communication**.
-For example, two nodes with hostname `node1` (10.0.0.1) and `node2` (10.0.0.2) should be set as:
-    - `/etc/hosts` in `node1`
-        ```
-        127.0.0.1 localhost
-        10.0.0.1 node1
-        ```
-    - `/etc/hosts` in `node2`
-        ```
-        127.0.0.1 localhost
-        10.0.0.2 node2
-        ```
-        
+### Highlights
+- Improves **pipeline iteration time** by up to **28.45%**.  
+- Increases **average GPU utilization** by up to **31.8%** across batch sizes.  
+- Validated with **ViT-Large (teacher)** and **ResNet-152 (student)** on multi-GPU setups.  
+- Confirms that **system-aware, profiling-based partitioning** is effective for scalable KD pipelines.  
 
-3. Configure the maximum number of open files. Recommended value is 409600. You can achieve this by either of followings:
-    - Add entry to `/etc/security/limits.conf` (Ubuntu)
-        ```
-        #<domain>   <type>  <item>  <value>
-        *           soft    nofile  409600
-        *           hard    nofile  409600
-        ```
 
-    -  Enter `ulimit -n 409600` in the shell before running.
+## Pretraining
 
-## Citation
-If you find paper useful for your research, please cite our paper.
-```bibtex
-@InProceedings{pmlr-v162-lim22a,
-  title = 	 {{TSP}ipe: Learn from Teacher Faster with Pipelines},
-  author =       {Lim, Hwijoon and Kim, Yechan and Yun, Sukmin and Shin, Jinwoo and Han, Dongsu},
-  booktitle = 	 {Proceedings of the 39th International Conference on Machine Learning},
-  pages = 	 {13302--13312},
-  year = 	 {2022},
-  editor = 	 {Chaudhuri, Kamalika and Jegelka, Stefanie and Song, Le and Szepesvari, Csaba and Niu, Gang and Sabato, Sivan},
-  volume = 	 {162},
-  series = 	 {Proceedings of Machine Learning Research},
-  month = 	 {17--23 Jul},
-  publisher =    {PMLR},
-  pdf = 	 {https://proceedings.mlr.press/v162/lim22a/lim22a.pdf},
-  url = 	 {https://proceedings.mlr.press/v162/lim22a.html},
-  abstract = 	 {The teacher-student (TS) framework, training a (student) network by utilizing an auxiliary superior (teacher) network, has been adopted as a popular training paradigm in many machine learning schemes, since the seminal work—Knowledge distillation (KD) for model compression and transfer learning. Many recent self-supervised learning (SSL) schemes also adopt the TS framework, where teacher networks are maintained as the moving average of student networks, called the momentum networks. This paper presents TSPipe, a pipelined approach to accelerate the training process of any TS frameworks including KD and SSL. Under the observation that the teacher network does not need a backward pass, our main idea is to schedule the computation of the teacher and student network separately, and fully utilize the GPU during training by interleaving the computations of the two networks and relaxing their dependencies. In case the teacher network requires a momentum update, we use delayed parameter updates only on the teacher network to attain high model accuracy. Compared to existing pipeline parallelism schemes, which sacrifice either training throughput or model accuracy, TSPipe provides better performance trade-offs, achieving up to 12.15x higher throughput.}
-}
+Train the teacher model on ImageNet100 with ViT-Large:
 
+```bash
+cd benchmarks/soft_target
+git checkout feature_profiling 
+conda activate tspipe
+export CUDA_VISIBLE_DEVICES=0,1,2,3
+
+python train_base.py \
+    --img_root=/data/imagenet2012/imagenet --save_root=./results/base/ \
+    --epochs=20 \
+    --data_name=imagenet100 \
+    --net_name=vit_large \
+    --num_class=100 \
+    --note=base-i100-vit-large
 ```
 
-## Credit
-Some of the codes were borrowed from following repositories:
-- https://github.com/kakaobrain/torchgpipe
-- https://github.com/sthalles/PyTorch-BYOL
-- https://github.com/facebookresearch/moco-v3
-- https://github.com/AberHu/Knowledge-Distillation-Zoo
-- https://github.com/huggingface/transformers
+If distributed execution is required:
+
+```bash
+torchrun --nproc_per_node=4 train_base.py \
+    --img_root=/data/imagenet2012/imagenet --save_root=./results/base/ \
+    --epochs=20 \
+    --data_name=imagenet100 \
+    --net_name=vit_large \
+    --num_class=100 \
+    --note=base-i100-vit-large
+```
+
+## Knowledge Distillation
+### 1. Baseline KD Training (TSPIPE)
+```bash
+export CUDA_VISIBLE_DEVICES=0,1,2,3
+python train_kd.py \
+    --img_root=/data/imagenet2012/imagenet --save_root=./results/st/ \
+    --t_model=./results/base/base-i100-vit-large/model_best.pth.tar \
+    --s_init=./results/base/base-i100-resnet152/initial_r152.pth.tar \
+    --kd_mode=st --lambda_kd=0.1 --t_name=vit_large --s_name=resnet152 \
+    --T=4.0 --data_name=imagenet100 --num_class=100 --batch_size=16 \
+    --tspipe-enable --tspipe-config=tspipe.yaml --num-node=1 --rank=0 --ip=localhost \
+    --note=kd-run
+```
+
+### 2. KD Training with Profiling (DPipe)
+```bash 
+cd benchmarks/soft_target
+git checkout feature_profiling 
+conda activate tspipe
+export CUDA_VISIBLE_DEVICES=0,1,2,3
+
+python train_kd_profiling.py \
+    --img_root=/data/imagenet2012/imagenet --save_root=./results/st/ \
+    --t_model=./results/base/base-i100-vit-large/model_best.pth.tar \
+    --s_init=./results/base/base-i100-resnet152/initial_r152.pth.tar \
+    --kd_mode=st --lambda_kd=0.1 --t_name=vit_large --s_name=resnet152 \
+    --T=4.0 --data_name=imagenet100 --num_class=100 --batch_size=128 \
+    --tspipe-enable --tspipe-config=tspipe.yaml --num-node=1 --rank=0 --ip=localhost \
+    --note=kd-run --epochs=1
+```
+
+## Notes
+- Ensure the ImageNet2012 path is correctly set.
+
+
+
+
+## Acknowledgement / Citation
+
+This project builds upon the [TSPIPE](https://github.com/kaist-ina/TSPipe) framework.  
+Please cite the original authors when using or extending this work:
+
+> TSPipe: Efficient Pipeline Parallel Training for Knowledge Distillation  
+> [https://github.com/kaist-ina/TSPipe](https://github.com/kaist-ina/TSPipe)
+
+The original LICENSE and CITATION files from the TSPipe project are retained in the repository root and should be followed accordingly.  

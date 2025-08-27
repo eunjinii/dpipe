@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from threading import Condition
 from typing import (Callable, Dict, Iterable, Iterator, List, Optional, Tuple,
                     Union, cast)
-
+import traceback
 import torch
 import torch.cuda.comm
 from torch import Tensor
@@ -276,11 +276,16 @@ class BatchQueue():
         print(self.epoch_boundaries)
 
     def stop(self):
-        self.cv.acquire()
+        # self.cv.acquire()
+        # self.running = False
+        # self.cv.notify()
+        # self.cv.release()
+        print("[LOG] batch_q.stop() called")
         self.running = False
-        self.cv.notify()
-        self.cv.release()
-
+        with self.cv:
+            print("[LOG] batch_q.stop(): Notifying all waiting threads")
+            self.cv.notify_all()
+        
     def wait_batch(self, batch_id: int):
         if batch_id <= 0:
             return
@@ -288,10 +293,13 @@ class BatchQueue():
         self.cv.acquire()
         while True:
             if batch_id <= self.highest_ready_batch_id:
+                # print(f"[BATCH_QUEUE] batch_id {batch_id} is ready (<= {self.highest_ready_batch_id})")
                 break
             elif not self.running:
+                # print(f"[BATCH_QUEUE] stop() detected. breaking wait loop (batch_id={batch_id})")
                 break
             else:
+                # print(f"[BATCH_QUEUE] waiting for batch_id {batch_id} to become ready...")
                 self.cv.wait()
                 continue
         self.cv.release()

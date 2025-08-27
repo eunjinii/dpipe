@@ -9,6 +9,8 @@ from typing import Callable, Dict, List, Optional, Union
 from multiprocessing import Process, Queue
 
 import torch
+from torch.futures import Future
+
 
 import tspipe.multiprocessing as mp
 from tspipe.affinity_manager import AffinityManager
@@ -82,11 +84,19 @@ class SubGpuWorker():
     def stop(self):
         if self.cv is None:
             self.cv = Condition()
-        self.cv.acquire()
+        # self.cv.acquire()
+        # self.running = False
+        # self.cv.notify()
+        # self.cv.release()
+        # self.task_queue.put(None)
+
         self.running = False
-        self.cv.notify()
-        self.cv.release()
         self.task_queue.put(None)
+        with self.cv:
+            self.cv.notify_all()
+        if self.base_worker.worker_level_cv:
+            with self.base_worker.worker_level_cv:
+                self.base_worker.worker_level_cv.notify_all()
 
     def log(self, *args):
         Log.d(" ".join([f"{self.thread.name if self.thread is not None else 'Uninitialized'}:\t", *args]))
@@ -110,18 +120,22 @@ class SubGpuWorker():
             '''For debugging purposes'''
             return False
 
-        while True:
-            if not self.running:
-                print(f"Terminating thread {self.thread.name}")
-                return
-
+        while self.running:
             # Block until receiving task
             try:
                 task: Optional[GpuTask] = self.task_queue.get(timeout=0.1)
             except Empty:
                 continue
-            if task is None:
-                continue
+            
+            if not self.running and self.task_queue.empty():
+                print(f"Terminating thread {self.thread.name}")
+                return
+            
+            if task is None or task.task_type == TaskType.TASK_TERMINATE:
+                print(f"[{self.role}] Received None task. Terminating thread.")
+                self.running = False
+                # break
+                return
 
             while not task.check_precondition(self.get_task_ctx(task)):
                 with self.base_worker.worker_level_cv:
@@ -142,11 +156,12 @@ class SubGpuWorker():
             self.last2_task = self.last_task
             self.last_task = self.current_task
             self.current_task = None
+            
             with self.base_worker.worker_level_cv:
                 self.base_worker.worker_level_cv.notify_all()
-            if task.task_type == TaskType.TASK_TERMINATE:
-                self.stop()
+                
             del task
+        return
 
 
 class SubCpuWorker(SubGpuWorker):
@@ -552,11 +567,14 @@ class GpuWorker(BaseWorker):
                                       f'task_{self.communicator_param.rank}')
         while True:
             task: Optional[GpuTask] = task_queue.get()
+            # print(f"[Worker-{self.partition_id}] Got task {task}")
             if task is None:
                 continue
             # print(f"Got {task}")
             self.schedule(task)
             if task.task_type == TaskType.TASK_TERMINATE:
+                print("[LOG] compute_worker_loop received TERMINATE")
+                # print(f"[Worker-{self.partition_id}] Received TERMINATE, breaking loop")
                 break
         self.cleanup()
 
@@ -631,5 +649,10 @@ class LocalWorker():
         self.worker_copy_batch.stop()
 
         print("Waiting for LocalWorker join")
+        
         self.worker_compute.thread.join()
         self.worker_copy_batch.thread.join()
+        
+        print(f"[DEBUG] {self.worker_compute.thread.name} alive: {self.worker_compute.thread.is_alive()}")
+        print(f"[DEBUG] {self.worker_copy_batch.thread.name} alive: {self.worker_copy_batch.thread.is_alive()}")
+        print("LocalWorker stopped.")

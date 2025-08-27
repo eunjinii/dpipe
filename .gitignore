@@ -149,3 +149,8 @@ imagenet
 **/*.tar
 **/runs
 .git.bak
+
+benchmarks/soft_target/nsys_logs/*.nsys-rep
+benchmarks/soft_target/nsys_logs/*.ncu-rep
+benchmarks/soft_target/nsys_logs/*.sqlite
+benchmarks/soft_target/ncu_logs/

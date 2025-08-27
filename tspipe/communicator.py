@@ -241,7 +241,6 @@ class NcclNodeContext:
         self.send_tensor_map: Dict[int, List[torch.Tensor]] = {}
 
     def enqueueTx(self, channel: 'Channel', obj):
-
         # generate NcclTask
         encoded, lst_tensors, lst_cksums = marshalize_object(self.comm.rank, obj, self.comm.device)
 
@@ -322,8 +321,12 @@ class Channel:
 
     def send(self, comm: 'Communicator', obj):
         assert self.dst_rank is not None, "Cannot send to read-only queue"
+        # print(f"comm.nccl_per_node_ctx: {comm.nccl_per_node_ctx}")
+        # print(f"dst_rank: {self.dst_rank}, exists_in_ctx: {self.dst_rank in comm.nccl_per_node_ctx}")
+
 
         if comm.nccl_per_node_ctx is None or self.dst_rank not in comm.nccl_per_node_ctx:
+            
             # is channel without NCCL transport
             encoded, lst_tensors, _ = marshalize_object(comm.rank, obj, 1)
             assert len(lst_tensors) == 0, f"{self} can only be used to transfer python objects and non-GPU tensors!"
@@ -367,7 +370,9 @@ class MuxChannel(Channel):
             channel.recv_q = self.recv_q
 
     def send(self, comm: 'Communicator', obj):
-        raise NotImplementedError
+        # raise NotImplementedError
+        for ch in self.channels:
+            ch.send(comm, obj)
 
     def enque_recv(self, packet: Packet):
         raise NotImplementedError
@@ -423,6 +428,7 @@ class Communicator:
         self.lst_threads_send_nccl: List[threading.Thread] = []
         self.lst_threads_recv_nccl: List[threading.Thread] = []
         if nccl_eligible:
+            print(f"Communicator is NCCL eligible: device={self.device}, rank={rank}, num_partition={self.comm_param.num_partition}")
             Log.v(f"Running communicator with device {device}")
             torch.cuda.set_device(self.device)
             nccl_init_method = f'tcp://{ip}:{PYTORCH_DISTRIBUTED_NCCL_PORT}'
@@ -503,9 +509,50 @@ class Communicator:
         dist.barrier()
         print("Leaving Barrier")
 
+    # def finish(self, wait=True):
+    #     self.running = False
+    #     print("Finish call")
+    #     if self.nccl_per_node_ctx is not None:
+    #         for ctx in self.nccl_per_node_ctx.values():
+    #             ctx.agreement_q.put(None)
+    #             ctx.recv_meta_q.put(None)
+    #             with ctx.send_cond:
+    #                 ctx.send_cond.notify()
+
+    #     for thread in [*self.lst_threads_recv_nccl, *self.lst_threads_send_nccl]:
+    #         thread.join()
+    #     # if wait:
+    #     #     print("Finish wait")
+    #     #     if self.device is not None:
+    #     #         dist.barrier()
+    #     # print("Finish OK")
+
+    #     # # dirty
+    #     # sleep(5)
+    #     if wait and self.device is not None:
+    #         try:
+    #             print("Finish wait")
+    #             dist.barrier()
+    #         except RuntimeError:
+    #             pass
+
+    #     # destroy process group 가능하면 게임에서 해제
+    #     if dist.is_initialized():
+    #         # dist.barrier()  
+    #         print("Destroying process group...")
+    #         dist.destroy_process_group()
+        
+    #     if rpc._is_current_rpc_agent_set():
+    #         print("Shutting down RPC agent...")
+    #         rpc.shutdown()
+
+    #     print("Finish OK")
+    #     sleep(5)  # 전체 sync 위해 가능성 있는 idle 시간
     def finish(self, wait=True):
         self.running = False
-        print("Finish call")
+        print(f"[Rank {self.rank}] Finish call")
+
+        # Thread 종료
         if self.nccl_per_node_ctx is not None:
             for ctx in self.nccl_per_node_ctx.values():
                 ctx.agreement_q.put(None)
@@ -515,28 +562,32 @@ class Communicator:
 
         for thread in [*self.lst_threads_recv_nccl, *self.lst_threads_send_nccl]:
             thread.join()
-        # if wait:
-        #     print("Finish wait")
-        #     if self.device is not None:
-        #         dist.barrier()
-        # print("Finish OK")
+        print(f"[Rank {self.rank}] NCCL threads joined.")
 
-        # # dirty
-        # sleep(5)
+        # NCCL barrier (GPU 노드만 해당)
         if wait and self.device is not None:
             try:
-                print("Finish wait")
+                print(f"[Rank {self.rank}] Entering NCCL barrier")
                 dist.barrier()
-            except RuntimeError:
-                pass
+                print(f"[Rank {self.rank}] Leaving NCCL barrier")
+            except RuntimeError as e:
+                print(f"[Rank {self.rank}] Barrier failed: {e}")
 
-        # destroy process group 가능하면 게임에서 해제
         if dist.is_initialized():
-            print("Destroying process group...")
+            print(f"[Rank {self.rank}] Destroying process group...")
             dist.destroy_process_group()
 
-        print("Finish OK")
-        sleep(5)  # 전체 sync 위해 가능성 있는 idle 시간
+        # 🔻 RPC shutdown은 모든 노드에서 반드시 호출되어야 함
+        if rpc._is_current_rpc_agent_set():
+            print(f"[Rank {self.rank}] Shutting down RPC agent...")
+            try:
+                rpc.shutdown()
+            except Exception as e:
+                print(f"[Rank {self.rank}] RPC shutdown error: {e}")
+            print(f"[Rank {self.rank}] RPC agent shutdown complete.")
+
+        print(f"[Rank {self.rank}] Finish OK")
+
 
     channel_name_set = set()
 

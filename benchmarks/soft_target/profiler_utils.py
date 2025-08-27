@@ -110,19 +110,8 @@ def create_compute_profile_hooks(task_name, task_fn):
         # torch.cuda.synchronize()
         # end_time = time.time()
 
-        if task.batch_id >= 6 and task.batch_id <= 10:
-            has_device_id = ctx.device_id in ['0','1','2','3', 0, 1, 2, 3]
-            if has_device_id:
-                mem = torch.cuda.memory_allocated(ctx.device_id) / (1024 ** 2)
-                max_mem = torch.cuda.max_memory_allocated(ctx.device_id) / (1024 ** 2)
-                # Start,End,Duration,task,batch,ubatch,partition,target,gpu
-                print(f'{task_name},{task.batch_id},{task.ubatch_id},{task.partition_id},{task.is_target},{ctx.device_id},{mem},{max_mem}')
-            else:
-                print(f'{task_name},{task.batch_id},{task.ubatch_id},{task.partition_id},{task.is_target},{ctx.device_id}')
-
-        #         print(f"[GPU {ctx.device_id}] Task={task_name:<20} | Batch={task.batch_id:<3} UBatch={task.ubatch_id:<2} "
-        #             f"| Partition={task.partition_id} Target={task.is_target} "
-        #             f"| StartTime={start_time:.6f} | Time={elapsed:.2f} ms | Mem={mem:.2f} MB | MaxMem={max_mem:.2f} MB")
+        # if task.batch_id >= 6 and task.batch_id <= 10:
+        #     print(f'{task_name},{task.batch_id},{task.ubatch_id},{task.partition_id},{task.is_target},{ctx.device_id}')
         return result
     return wrapped_fn
 

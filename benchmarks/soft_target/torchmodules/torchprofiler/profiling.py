@@ -1,5 +1,3 @@
-# Copyright (c) Microsoft Corporation.
-# Licensed under the MIT license.
 # Modified for TSPipe by Eunjin Lee
 
 import torch
@@ -34,37 +32,33 @@ class Profiling(object):
     def __exit__(self, *args):
         self.stop()
 
-    def processed_times(self):
+    def processed_results(self):
         records = []
         for index, (module, forward_info) in enumerate(self.forward_dict.items()):
             module_name = str(module)
-            forward_pid, forward_time_ms, input_act_shape, output_act_shape, nb_params \
+            _, forward_time_ms, input_act_shape, output_act_shape, param_size_bytes \
                                                                     = forward_info
             accum_activation_size_bytes = self.accumulated_activation_size_bytes[str(index)]
             
             if module in self.backward_dict:
-                backward_pid, backward_time_ms = self.backward_dict[module]
+                _, backward_time_ms = self.backward_dict[module]
                 records.append((
                     module_name,
                     forward_time_ms,                                             # Convert to ms
-                    forward_pid,
                     backward_time_ms if backward_time_ms is not None else -1,
-                    backward_pid,
                     input_act_shape,
                     output_act_shape,
-                    nb_params,
+                    param_size_bytes,
                     accum_activation_size_bytes  # Convert to bytes
                 ))
             else:
                 records.append((
                     module_name,
                     forward_time_ms,                                          
-                    forward_pid,
-                    -1,
                     -1,
                     input_act_shape,
                     output_act_shape,
-                    nb_params,
+                    param_size_bytes,
                     accum_activation_size_bytes
                 ))
 
@@ -111,9 +105,9 @@ class Profiling(object):
         input_shape = list(input[0].size()) if isinstance(input, tuple) and len(input) > 0 else None
         output_shape = list(output.size()) if isinstance(output, torch.Tensor) else \
                     list(output[0].size()) if isinstance(output, (list, tuple)) and output else None
-        nb_params = sum(p.numel() for p in module.parameters() if p.requires_grad)
-        
-        self.forward_dict[module] = [os.getpid(), elapsed_time_ms, input_shape, output_shape, nb_params]
+        param_size_bytes = sum(p.numel() * p.element_size() for p in module.parameters() if p.requires_grad)
+
+        self.forward_dict[module] = [os.getpid(), elapsed_time_ms, input_shape, output_shape, param_size_bytes]
 
     def _backward_pre_hook(self, module, grad_output):
         if not self.profiling_on:

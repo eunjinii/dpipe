@@ -12,6 +12,7 @@ from typing import Callable, Dict, Iterable, List, Optional, Tuple, Union, cast
 
 import torch
 import yaml
+import sys
 
 import tspipe
 from tspipe import batch_ops
@@ -25,7 +26,7 @@ from tspipe.gpu_context import StreamDescriptor, StreamType, TaskContext
 from tspipe.gpu_task import GpuTask, TaskType
 from tspipe.gpu_worker import GpuWorker, LocalWorker
 from tspipe.logger import Log
-from tspipe.profiler import Operation, ProfilerDelegateWorker, profile_init
+from tspipe.profiler import Operation, ProfilerDelegateWorker, profile_init, TSPipeProfiler
 from tspipe.scheduler import TSPipeScheduler
 from tspipe.prototype_scheduler import TSPipeSchedulerKD
 from tspipe.utils import get_shape, verify_module
@@ -82,6 +83,8 @@ class TSPipe():
         self.target_train_mode  = target_train_mode
         self.extra_args         = extra_args
         self.scatter_gather_fn  = scatter_gather_fn
+        
+        self.terminate_futures = [] # futures for termination tasks
 
         Log.i(f"====== TSPipe (v{tspipe.__version__}) Initializing =====")
         Log.i(f"Running on Python {python_version()}, PyTorch {torch.__version__}")
@@ -211,8 +214,6 @@ class TSPipe():
             log_channels.append(self.comm.create_channel(f'log_{i}', self.num_partitions - 1))
         self.comm.create_channel_mux('log', *log_channels)
         
-        # self.profiler_delegate_worker = ProfilerDelegateWorker(DistributedQueue(None, self.comm.rank, 'log'))
-        # init_gpu_task_profiler(output_dir="profiling_logs", filename="gpu_task_summary.txt")
 
         # barrier to wait other workers
         self.comm.wait_ready()
@@ -229,7 +230,9 @@ class TSPipe():
             self.comm.send(f'init_model_{i}', (self.partitions_online[i], self.partitions_target[i]))
 
         # start profiler
-        profile_init()
+        # with TSPipeProfiler("log.csv"):
+        #     profile_init()
+        # self.profiler_delegate_worker = ProfilerDelegateWorker(DistributedQueue(None, self.comm.rank, 'log'))
 
         # start pipeline
         self.start_pipeline()
@@ -264,11 +267,11 @@ class TSPipe():
 
         for schedules in self.task_scheduler.schedule_generator(): # 한 사이클의 작업들 리스트가 training 끝날 때까지 무한생성
             if len(set_terminated_partition) == self.num_partitions:
-                Log.v("Finishing scheduling loop, since termination signal is sent to everyone")
+                print("[SCHEDULER] Termination signal is sent to all partitions. Stopping scheduler loop.")
                 self.running = PipelineRunState.STOPPED
             
             if self.running == PipelineRunState.STOPPED:
-                Log.v("Stopping Thread Scheduler")
+                print("[SCHEDULER] Scheduler thread exiting.")
                 return
 
             for sched in schedules: # 4개 리스트. 한 사이클 동안 각 파티션이 무슨 작업을 할지
@@ -276,13 +279,15 @@ class TSPipe():
                     is_target = sched.is_target
                     terminate = False
                     if self.running != PipelineRunState.RUNNING and sched.batch_idx > self.last_batch_idx:
+                        # print(f"[LOG] Scheduler terminating at batch {sched.batch_idx}, reason: running={self.running}")
                         terminate = True
                         
                     if terminate:
+                        # print(f"[SCHEDULER] Terminating scheduler at batch {sched.batch_idx} (last_batch_idx={self.last_batch_idx})")
                         if sched.j not in set_terminated_partition:
-                            task_terminate = GpuTask(TaskType.TASK_TERMINATE, sched.batch_idx, sched.view_idx, sched.i, sched.j, is_target)
-                            Log.v(f"Issuing termination to partition {sched.j}")
-                            self.schedule_task(task_terminate)
+                            # task_terminate = GpuTask(TaskType.TASK_TERMINATE, sched.batch_idx, sched.view_idx, sched.i, sched.j, is_target)
+                            # print(f"[SCHEDULER] Issuing TASK_TERMINATE to partition {sched.j}")
+                            # self.schedule_task(task_terminate)
                             set_terminated_partition.add(sched.j)
                         continue
                     
@@ -374,9 +379,10 @@ class TSPipe():
         self.highest_scheduled_batch_id = max(self.highest_scheduled_batch_id, gpu_task.batch_id)
         if gpu_task.task_type == TaskType.TASK_TERMINATE:
             if gpu_task.partition_id is not None and gpu_task.partition_id >= 0:
-                self.comm.send(f'task_{gpu_task.partition_id}', gpu_task)
+                future = self.comm.send(f'task_{gpu_task.partition_id}', gpu_task)
+                self.terminate_futures.append(future)
             else:
-                self.local_worker.schedule(deepcopy(gpu_task))
+                self.local_worker.schedule(gpu_task)
         elif gpu_task.task_type == TaskType.TASK_COPY_BATCH or gpu_task.task_type == TaskType.TASK_COPY_BATCH_OUT:
             self.comm.send(f'task_{gpu_task.partition_id}', gpu_task)
         elif gpu_task.task_type == TaskType.TASK_COPY_GRAD or gpu_task.task_type == TaskType.TASK_COPY_MODEL:
@@ -402,7 +408,7 @@ class TSPipe():
         assert self.rank == 0, "Must be primary to feed batch"
 
         if self.batch_q.next_id >= self.max_step_profiling:
-            Log.i(f"[feed] Max step {self.max_step_profiling} reached. Skipping further feed.")
+            # print(f"[feed] Max step {self.max_step_profiling} reached. Skipping further feed.")
             return None
 
         # sanity check
@@ -431,7 +437,7 @@ class TSPipe():
         # inject batches to batch_q and wait for the loss
         for view_m1, view_m2 in zip(minibatches_view_m1, minibatches_view_m2):
             if self.batch_q.next_id >= self.max_step_profiling:
-                Log.i(f"[feed] Max step {self.max_step_profiling} reached. Skipping further feed.")
+                # Log.i(f"[feed] Max step {self.max_step_profiling} reached. Skipping further feed.")
                 return None
 
             batches_1 = self.scatter_gather_fn.scatter(view_m1.tensor_or_tensors, self.num_ubatches)
@@ -463,45 +469,61 @@ class TSPipe():
         print(f"epoch will end at batch {self.last_batch_idx+1}")
         self.batch_q.report_epoch_boundary()
 
-
     def stop(self) -> None:
         assert self.rank == 0
 
-        Log.v("Issued stop here!")
+        # =================== Scheduler thread exit ===================
+        # print("[STOP] stop() called by rank 0")
         self.running = PipelineRunState.PENDING_STOP
-        self.batch_q.stop()
+        # print(f"[STOP] PipelineRunState set to PENDING_STOP")
         
+        # print("[STOP] Calling batch_q.stop()")
+        self.batch_q.stop()
+        # print("[STOP] batch_q.stop() returned")
+        
+        
+        # FIXME: Alredy done when (running = PENDING_STOP --> terminate = True) in _thread_scheduler()
         for p_id in range(self.num_partitions):
             task_terminate = GpuTask(TaskType.TASK_TERMINATE, 0, 0, 0, p_id, False)
+            # print(f"[DEBUG] scheduling TERMINATE to partition {p_id}")
             self.schedule_task(task_terminate)
 
         task_terminate = GpuTask(TaskType.TASK_TERMINATE, 0, 0, 0, -1, False)
-        Log.v(f"Issuing termination to CPU partition")
+        # print(f"[DEBUG] scheduling TERMINATE to partition {-1}")
         self.schedule_task(task_terminate)
+        
+        
+        # for fut in self.terminate_futures:
+        #     print(f"[DEBUG] FUTURE {fut}, done={fut.done()}")
+        #     fut.wait()  # 또는 .result() 로 exception까지 체크
 
-        # wait for scheduler thread stop
         self.thread.join()
+        # if self.thread.is_alive():
+        #     print("[DEBUG] SchedulerThread thread did NOT join gracefully")
+        # else:
+        #     print("[DEBUG] SchedulerThread thread joined successfully")
 
-        # stop_gpu_task_profiler()
         torch.cuda.profiler.stop()
         
-        for idx, channel in enumerate(self.model_out_channels):
-            print(channel.name)
-            new_state_dict = channel.recv()
-            print(f"got new_state_dict f{get_shape(new_state_dict)}")
-            self.partitions_target[idx].load_state_dict(new_state_dict)
+        # for idx, channel in enumerate(self.model_out_channels):
+        #     print(channel.name)
+        #     new_state_dict = channel.recv()
+        #     print(f"got new_state_dict f{get_shape(new_state_dict)}")
+        #     self.partitions_target[idx].load_state_dict(new_state_dict)
 
-        print("Terminating local_worker")
-        self.local_worker.stop()
+        self.local_worker.stop() # Stop and join local worker thread
+        sleep(10)
 
+        # print("[DEBUG] BEFORE profiler_delegate_worker.join()")
         # self.profiler_delegate_worker.join()
+        # print("[DEBUG] AFTER profiler_delegate_worker.join()")
 
-        print("Terminating GPU workers")
+        # print("Terminating GPU workers")
         for w in self.gpu_workers:
             w.join()
         
         
-        print("Terminating comm")
+        # print("Terminating comm")
         self.comm.finish(False)
         sleep(10)
 
