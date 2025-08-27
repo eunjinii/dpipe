@@ -150,7 +150,20 @@ imagenet
 **/runs
 .git.bak
 
-benchmarks/soft_target/nsys_logs/*.nsys-rep
-benchmarks/soft_target/nsys_logs/*.ncu-rep
-benchmarks/soft_target/nsys_logs/*.sqlite
-benchmarks/soft_target/ncu_logs/
+# profiler logs
+*.nsys-rep
+*.ncu-rep
+*.qdrep
+*.sqlite
+*.sqlite3
+*.nvvp
+
+# wandb runs
+wandb/
+*.wandb
+
+# any benchmark logs
+benchmarks/**/nsys_logs/
+benchmarks/**/ncu_logs/
+benchmarks/**/wandb/
+benchmarks/**/logs/
